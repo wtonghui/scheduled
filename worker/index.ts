@@ -40,9 +40,30 @@ const runner = createRunner(config.WORKER_MAX_CONCURRENCY, {
 });
 let shuttingDown = false;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let renewTimer: ReturnType<typeof setInterval> | null = null;
+/** 续租节拍：租约 1/4，上下各钳（2s~10s）。独立于心跳——对账/归档再慢也不耽误续命。 */
+const RENEW_INTERVAL_MS = Math.max(2000, Math.min(10000, LEASE_SECONDS * 250));
+/** 心跳节拍（名单公示/对账用）。 */
+const HEARTBEAT_INTERVAL_MS = Math.max(5000, INTERVAL_MS * 2);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 执行期续租（独立短 timer）：长任务不丢租约（只续自己认领的行，不影响主循环）。 */
+async function renewLeasesOnce(): Promise<void> {
+  try {
+    const ids = [...runner.runningTaskIds];
+    const renewed = await renewTaskLeases(ids, workerId, LEASE_SECONDS);
+    if (ids.length > 0 && renewed < ids.length) {
+      logger.warn(
+        { expected: ids.length, renewed },
+        "lease renewal missed some running tasks (reclaimed by another instance?)",
+      );
+    }
+  } catch (error) {
+    logger.warn({ err: (error as Error).message }, "lease renewal failed");
+  }
 }
 
 async function heartbeat(): Promise<void> {
@@ -55,21 +76,18 @@ async function heartbeat(): Promise<void> {
         status: "active",
         claimedRunIds: [],
       },
-      update: { lastHeartbeatAt: new Date(), status: "active" },
+      // 名单即本 worker 在途执行行（manual 带外调用的存活证据，对账凭名单豁免）；
+      // 跑完即从 runner 集合移除，下轮心跳自动掉出名单，无需清理
+      update: {
+        lastHeartbeatAt: new Date(),
+        status: "active",
+        claimedRunIds: [...runner.claimedExecutionIds],
+      },
     });
     workerHeartbeats.inc({ worker_id: workerId });
 
-    // 执行期续租：长任务不丢租约（只续自己认领的行，不影响主循环）
-    const ids = [...runner.runningTaskIds];
-    const renewed = await renewTaskLeases(ids, workerId, LEASE_SECONDS);
-    if (ids.length > 0 && renewed < ids.length) {
-      logger.warn(
-        { expected: ids.length, renewed },
-        "lease renewal missed some running tasks (reclaimed by another instance?)",
-      );
-    }
-
     // 孤儿对账：死 worker 遗留 running → failed（不重跑，防双副作用）；清过期认领
+    // （续租已摘到独立短 timer，对账/归档再慢也不耽误续命）
     await reconcileOrphanExecutions();
 
     // retention 归档：超期终态搬进 *_archive；慢通道 24h 一次（多 pod 各跑各的，分片幂等收敛）
@@ -194,6 +212,9 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
   }
+  if (renewTimer) {
+    clearInterval(renewTimer);
+  }
   // 超过宽限仍未排空 → 强杀在途执行（abort 后执行器抛错、快速终态）
   const forceAbort = setTimeout(() => {
     logger.warn("drain grace exceeded; aborting in-flight tasks");
@@ -262,7 +283,15 @@ async function main(): Promise<void> {
     logger.info({ reconciled }, "reconciled orphan executions after restart");
   }
 
-  void (heartbeatTimer = setInterval(() => void heartbeat(), Math.max(5000, INTERVAL_MS * 2)));
+  void (heartbeatTimer = setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL_MS));
+  void (renewTimer = setInterval(() => void renewLeasesOnce(), RENEW_INTERVAL_MS));
+  // 配比自检：租约相对心跳太短 → 误判孤儿概率上升（牌子过期≠人死了），只告警不断联
+  if (LEASE_SECONDS * 1000 < 4 * HEARTBEAT_INTERVAL_MS) {
+    logger.warn(
+      { leaseMs: LEASE_SECONDS * 1000, heartbeatMs: HEARTBEAT_INTERVAL_MS },
+      "worker lease is short relative to heartbeat interval; orphan false positives more likely",
+    );
+  }
   await heartbeat();
 
   // 中继走独立后台通道，与领取解耦

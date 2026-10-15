@@ -212,10 +212,11 @@ describe("worker execution", () => {
     const task = await createTestTask(tenantId, {
       nextRunAt: new Date(Date.now() - 5_000),
     });
-    const first = await claimDueTasks("worker-a", 60, 10, true);
+    // batch 放大：共享测试库可能有其他租户遗留的到期任务，LIMIT 10 会把新鲜任务挤出候选集
+    const first = await claimDueTasks("worker-a", 60, 100, true);
     expect(first.some((c) => c.task.id === task.id)).toBe(true);
 
-    const second = await claimDueTasks("worker-b", 60, 10, true);
+    const second = await claimDueTasks("worker-b", 60, 100, true);
     expect(second.some((c) => c.task.id === task.id)).toBe(false);
 
     const row = await prisma.task.findUnique({ where: { id: task.id } });
@@ -230,10 +231,10 @@ describe("worker execution", () => {
     const task = await createTestTask(tenantId, {
       nextRunAt: new Date(Date.now() - 5_000),
     });
-    const first = await claimDueTasks("worker-b", 60, 10, false);
+    const first = await claimDueTasks("worker-b", 60, 100, false);
     expect(first.some((c) => c.task.id === task.id)).toBe(true);
 
-    const second = await claimDueTasks("worker-a", 60, 10, false);
+    const second = await claimDueTasks("worker-a", 60, 100, false);
     expect(second.some((c) => c.task.id === task.id)).toBe(false);
 
     const row = await prisma.task.findUnique({ where: { id: task.id } });
@@ -365,6 +366,29 @@ describe("worker execution", () => {
     expect(r.freeSlots).toBe(0);
     await r.drain(6000);
     expect(r.freeSlots).toBe(1);
+  }, 15000);
+
+  it("same-task parallel executions share one renewal entry by refcount (P0-2)", async () => {
+    const task = await createTestTask(tenantId, { taskType: "noop" });
+    const r = createRunner(2);
+    r.submit([
+      {
+        kind: "scheduled",
+        task: taskFor(task.id, { url: `${baseUrl}/slow` }, { timeoutMs: 5000, maxAttempts: 1 }),
+        scheduledAt: new Date(),
+      },
+      {
+        kind: "scheduled",
+        task: taskFor(task.id, { url: `${baseUrl}/ok` }, { timeoutMs: 5000, maxAttempts: 1 }),
+        scheduledAt: new Date(),
+      },
+    ]);
+    // 快的（/ok 即时）先跑完，慢的（/slow 3s）还在跑：幸存者不断续
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(r.inFlightCount).toBe(1);
+    expect([...r.runningTaskIds]).toContain(task.id);
+    await r.drain(8000);
+    expect([...r.runningTaskIds]).toHaveLength(0);
   }, 15000);
 
   it("renews lease for long-running tasks so another instance cannot re-claim", async () => {

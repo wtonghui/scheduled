@@ -66,6 +66,23 @@ export interface RunOutcome {
   status: "succeeded" | "failed" | "timeout" | "dead";
 }
 
+/**
+ * 终态持久化失败：副作用（HTTP）已发生、终态意图明确，但落库失败。
+ * 外层 catch 识别后只告警、不进业务重试/改判；行保持 running，交对账收敛。
+ */
+export class FinalizePersistError extends Error {
+  readonly executionId: string;
+  readonly causeCode?: string;
+  constructor(executionId: string, cause: unknown) {
+    super(
+      `finalize persistence failed for execution ${executionId}: ${(cause as Error)?.message ?? String(cause)}`,
+    );
+    this.name = "FinalizePersistError";
+    this.executionId = executionId;
+    this.causeCode = (cause as { code?: string })?.code;
+  }
+}
+
 async function createExecution(
   taskId: string,
   idempotencyKey: string,
@@ -228,7 +245,9 @@ export function buildDegradedOutbox(
   return out;
 }
 
-/** 终态更新 + 通知 outbox 同一事务（run_id 唯一幂等）。渲染在事务外，DB 瞬时冲突退避重试。 */
+/** 终态更新 + 通知 outbox 同一事务（run_id 唯一幂等）。渲染在事务外，DB 瞬时冲突退避重试。
+ * 行状态门：只有还在跑才落终态；被人抢先终结（对账/并发）则尊重对方 verdict，
+ * 不写 outbox、不覆盖。@returns true=终态落库，false=竞输 */
 async function finalizeExecution(
   executionId: string,
   fields: FinalizeFields,
@@ -236,7 +255,7 @@ async function finalizeExecution(
   scheduledAt: Date,
   errorMessage: string | null,
   executorResult?: unknown,
-): Promise<void> {
+): Promise<boolean> {
   // 防御：缺省通知上下文（测试/手工构造定义时）→ 不通知、不报错
   const notifyCtx: NotifyContext = {
     tenantId: task.tenantId ?? "",
@@ -306,9 +325,10 @@ async function finalizeExecution(
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       const preparedSnapshot = prepared;
-      await prisma.$transaction(async (tx) => {
-        await tx.taskExecution.update({
-          where: { id: executionId },
+      const wrote = await prisma.$transaction(async (tx) => {
+        // 行状态门：还在跑才落终态；0 行=被人抢先终结，尊重对方 verdict，直接返回不写 outbox
+        const hit = await tx.taskExecution.updateMany({
+          where: { id: executionId, status: "running" },
           data: {
             status: fields.status,
             startedAt: fields.startedAt,
@@ -320,16 +340,26 @@ async function finalizeExecution(
             notifySnapshot,
           },
         });
+        if (hit.count === 0) {
+          return false;
+        }
         try {
           await writePreparedOutbox(notifyCtx, summary, preparedSnapshot, tx);
         } catch (error) {
           if ((error as { code?: string }).code === "P2002") {
-            return;
+            return true;
           }
           throw error;
         }
+        return true;
       });
-      return;
+      if (!wrote) {
+        logger.warn(
+          { execution_id: executionId },
+          "finalize lost race: execution already closed, keeping existing verdict",
+        );
+      }
+      return wrote;
     } catch (error) {
       const code = (error as { code?: string }).code;
       lastError = error;
@@ -341,6 +371,25 @@ async function finalizeExecution(
     }
   }
   throw lastError;
+}
+
+/** 终态竞输兜底：读回真正的 verdict（行被删则按本意返回并告警）。 */
+async function readCurrentOutcome(
+  executionId: string,
+  intended: RunOutcome["status"],
+): Promise<RunOutcome> {
+  const current = await prisma.taskExecution.findUnique({ where: { id: executionId } }).catch(
+    () => null,
+  );
+  const status = current?.status;
+  if (status === "succeeded" || status === "failed" || status === "dead" || status === "timeout") {
+    return { executionId, status };
+  }
+  logger.warn(
+    { execution_id: executionId },
+    "execution row vanished after finalize race; reporting intended outcome",
+  );
+  return { executionId, status: intended };
 }
 
 export async function runTaskWithScheduledAt(
@@ -386,7 +435,24 @@ export async function runTaskWithScheduledAt(
 
     const startedAt = new Date();
     taskInFlight.inc();
-    await prisma.taskExecution.update({ where: { id: execution.id }, data: { status: "running" } });
+    // 开跑门：pending/running 才开跑；被人抢先终结（对账）则尊重 verdict，不复活执行
+    const began = await prisma.taskExecution.updateMany({
+      where: { id: execution.id, status: { in: ["pending", "running"] } },
+      data: { status: "running" },
+    });
+    if (began.count === 0) {
+      taskInFlight.dec();
+      const current = await prisma.taskExecution.findUnique({ where: { id: execution.id } });
+      const st = current?.status;
+      if (st === "succeeded" || st === "failed" || st === "dead" || st === "timeout") {
+        logger.warn(
+          { execution_id: execution.id, status: st },
+          "execution closed before start; respecting existing verdict",
+        );
+        return { executionId: execution.id, status: st };
+      }
+      throw new Error(`execution ${execution.id} vanished before start`);
+    }
 
     try {
       // onProgress 由执行器在流式取得进展时调用 → withTimeout 重置空闲计时器（长流续命）；
@@ -411,19 +477,40 @@ export async function runTaskWithScheduledAt(
       }
       taskAttemptsTotal.inc({ status: "succeeded" });
       taskRunsTotal.inc({ status: "succeeded" });
-      await finalizeExecution(
-        execution.id,
-        {
-          status: "succeeded",
-          startedAt,
-          finishedAt: new Date(),
-          durationMs: Date.now() - startedAt.getTime(),
-        },
-        task,
-        scheduledAt,
-        null,
-        execResult?.result,
-      );
+      // 终态落库失败 ≠ 业务失败：HTTP 已成功发出，绝不重调、绝不改判。
+      // finalize 内部已有 3 次退避；此处再给 3 轮长退避（DB 抖动窗口，P0-3 行状态门保证重调幂等）；
+      // 仍失败 → FinalizePersistError，外层识别后只告警（行保持 running 交对账），不进业务重试。
+      let wrote = false;
+      let persistError: unknown = null;
+      for (let extra = 0; extra < 3; extra += 1) {
+        try {
+          wrote = await finalizeExecution(
+            execution.id,
+            {
+              status: "succeeded",
+              startedAt,
+              finishedAt: new Date(),
+              durationMs: Date.now() - startedAt.getTime(),
+            },
+            task,
+            scheduledAt,
+            null,
+            execResult?.result,
+          );
+          persistError = null;
+          break;
+        } catch (error) {
+          persistError = error;
+          logger.warn(
+            { task_id: task.id, execution_id: execution.id, err: (error as Error).message },
+            "terminal persist failed, extended retry",
+          );
+          await new Promise((r) => setTimeout(r, computeRetryDelayMs(1000, extra)));
+        }
+      }
+      if (persistError) {
+        throw new FinalizePersistError(execution.id, persistError);
+      }
       logger.info(
         {
           task_id: task.id,
@@ -434,8 +521,20 @@ export async function runTaskWithScheduledAt(
         },
         "task run finished",
       );
+      if (!wrote) {
+        // 终态竞输（对账抢先）：HTTP 明明成功，但 verdict 已归对账，认它
+        return readCurrentOutcome(execution.id, "succeeded");
+      }
       return { executionId: execution.id, status: "succeeded" };
     } catch (error) {
+      // 终态持久化失败：副作用已发生，不得重调、不得改判；只告警，行保持 running 交对账收敛
+      if (error instanceof FinalizePersistError) {
+        logger.error(
+          { task_id: task.id, execution_id: error.executionId, code: error.causeCode },
+          "succeeded execution could not persist terminal state; NOT retrying business",
+        );
+        throw error;
+      }
       const finishedAt = new Date();
       const terminal = terminalStatusOf(error);
       const errorJson = serializeError(error);
@@ -444,7 +543,7 @@ export async function runTaskWithScheduledAt(
       if (verdict === "permanent") {
         taskAttemptsTotal.inc({ status: "failed" });
         taskRunsTotal.inc({ status: "failed" });
-        await finalizeExecution(
+        const wrotePerm = await finalizeExecution(
           execution.id,
           {
             status: terminal,
@@ -462,6 +561,9 @@ export async function runTaskWithScheduledAt(
           { task_id: task.id, attempt, err: (error as Error).message },
           "task failed permanently",
         );
+        if (!wrotePerm) {
+          return readCurrentOutcome(execution.id, "failed");
+        }
         return { executionId: execution.id, status: "failed" };
       }
 
@@ -490,7 +592,7 @@ export async function runTaskWithScheduledAt(
       taskAttemptsTotal.inc({ status: terminal });
       taskRunsTotal.inc({ status: "dead" });
       deadLetterTotal.inc({ task_id: task.id });
-      await finalizeExecution(
+      const wroteDead = await finalizeExecution(
         execution.id,
         {
           status: "dead",
@@ -512,6 +614,9 @@ export async function runTaskWithScheduledAt(
         },
         "task dead-lettered after max attempts",
       );
+      if (!wroteDead) {
+        return readCurrentOutcome(execution.id, "dead");
+      }
       return { executionId: execution.id, status: "dead" };
     } finally {
       taskInFlight.dec();

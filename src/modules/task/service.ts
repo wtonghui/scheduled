@@ -968,10 +968,23 @@ export async function remove(tenantId: string, id: string): Promise<void> {
   // 硬删除（v1）：同一事务内先清 outbox/执行，避免 FK（run_id→execution、task_id）冲突；
   // 归档表无 FK，顺手按 taskId 清掉（webhook 归档有 taskId 列，无需 join）。
   const result = await prisma.$transaction(async (tx) => {
-    // 归属前置：跨租户直接 404，避免先删后判误删数据
-    const owned = await tx.task.findFirst({ where: { id, tenantId }, select: { id: true } });
-    if (!owned) {
+    // 归属前置 + 行锁：跨租户直接 404；并发领取（task UPDATE 拿行锁）在此排队，
+    // 提交通后按新状态收敛——不静默删在飞执行。
+    const locked = (await tx.$queryRawUnsafe(
+      `SELECT id FROM task WHERE id = ? AND tenant_id = ? FOR UPDATE`,
+      id,
+      tenantId,
+    )) as Array<{ id: string }>;
+    if (locked.length === 0) {
       throw new AppError(404, "NOT_FOUND", "task not found");
+    }
+    // 在飞守卫：有效租约（定时在跑）或 running 执行行（带外 manual 无租约）→ 409，先停后删
+    const [live, flying] = await Promise.all([
+      tx.task.findFirst({ where: { id, tenantId }, select: { claimedUntil: true } }),
+      tx.taskExecution.findFirst({ where: { taskId: id, status: "running" }, select: { id: true } }),
+    ]);
+    if ((live?.claimedUntil && live.claimedUntil.getTime() > Date.now()) || flying) {
+      throw new AppError(409, "CONFLICT", "task is running; try again after it finishes");
     }
     const executions = await tx.taskExecution.findMany({
       where: { taskId: id },
@@ -990,11 +1003,34 @@ export async function remove(tenantId: string, id: string): Promise<void> {
   }
 }
 
+/** run-now 短窗去重：N 秒内同任务已有 manual 未终态行 → 直接复用（防双击/网关重试双执行）。 */
+const RUN_NOW_DEDUP_MS = 10_000;
+
 /** run-now：创建一次 manual 执行（绕过调度立即入队）。 */
 export async function runTaskNow(tenantId: string, taskId: string) {
   const task = await getTaskByTenant(tenantId, taskId);
   if (!task) {
     throw new AppError(404, "NOT_FOUND", "task not found");
+  }
+  // 去重：已有 pending（还没开跑，重复点单毫无意义）→ 直接复用，不限龄；
+  // 已在跑且是 N 秒内建的（双击/重试）→ 复用；跑了很久的在途 + 新点击 → 视为刻意并跑，建新行。
+  const recent = await prisma.taskExecution.findFirst({
+    where: {
+      taskId,
+      trigger: "manual",
+      OR: [
+        { status: "pending" },
+        { status: "running", createdAt: { gt: new Date(Date.now() - RUN_NOW_DEDUP_MS) } },
+      ],
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  if (recent) {
+    logger.info(
+      { task_id: taskId, execution_id: recent.id, status: recent.status },
+      "run-now deduped: reusing recent manual execution",
+    );
+    return recent;
   }
   const now = new Date();
   const idempotencyKey = `${taskId}:${now.toISOString()}`;

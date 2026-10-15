@@ -6,6 +6,14 @@ import { prisma } from "../src/lib/db";
 import { type HolidayPolicy, adjustForHolidays } from "../src/lib/holiday";
 import { logger } from "../src/lib/logger";
 import { taskClaimDurationMs } from "../src/lib/metrics";
+import { buildDegradedOutbox } from "../src/modules/execution/service";
+import type { NotifyContext, PreparedOutbox, RunSummary } from "../src/modules/notification/service";
+import {
+  buildNotifySnapshot,
+  notificationExpectation,
+  prepareNotificationOutbox,
+  writePreparedOutbox,
+} from "../src/modules/notification/service";
 import type { RunTaskDefinition } from "../src/modules/execution/service";
 
 /**
@@ -14,12 +22,21 @@ import type { RunTaskDefinition } from "../src/modules/execution/service";
  *   → SETTLE（失败重读定夺）。归属唯一靠写谓词（tick 等值/maxRuns/endsAt/租约），
  *   单语句原子，任意 MySQL/MariaDB 版本、多 pod 同一语义。
  * - 手动运行（run-now）领取：status='pending' AND trigger='manual' 的执行行。
+ *   manual 是带外的普通调用：不读不写 task 租约（与定时 tick 的 skip/queue 约束脱钩），
+ *   存活证据改走 worker 心跳名单（worker_lease.claimed_run_ids），对账凭名单豁免。
  * - 重启对账 + 租约回收（T038）。
  */
 
 export type ClaimItem =
   | { kind: "scheduled"; task: RunTaskDefinition; scheduledAt: Date }
-  | { kind: "manual"; task: RunTaskDefinition; scheduledAt: Date; executionId: string };
+  | {
+      kind: "manual";
+      task: RunTaskDefinition;
+      scheduledAt: Date;
+      executionId: string;
+      /** 执行行 trigger：manual=带外调用（不碰 task 租约）；queued=调度家族（拿租约续租） */
+      trigger: "manual" | "queued";
+    };
 
 /**
  * 自动停用原因（写时定夺，与 TaskStopReason 枚举同值）：
@@ -558,25 +575,36 @@ export async function claimDueItems(
         if (claimed === 0) {
           continue;
         }
-      } else {
-        // 抢不到（status 已非 pending）则跳过，多实例仍恰好一次
-        const claimed = await tx.$executeRaw(
-          Prisma.sql`UPDATE task_execution SET status = 'running' WHERE id = ${exec.id} AND status = 'pending'`,
+        // queued（调度家族）：拿租约作运行证据，续租/对账统一走 task 行
+        await tx.$executeRaw(
+          Prisma.sql`
+            UPDATE task SET claimed_by = ${workerId},
+              claimed_until = DATE_ADD(NOW(), INTERVAL ${leaseSeconds} SECOND)
+            WHERE id = ${row.id}
+          `,
         );
-        if (claimed === 0) {
-          continue;
-        }
+        items.push({
+          kind: "manual",
+          trigger: "queued",
+          task: toTaskDefinition(row),
+          scheduledAt: new Date(exec.scheduledAt),
+          executionId: exec.id,
+        });
+        continue;
       }
-      // 执行层领取同样给 task 打租约：运行=租约的证据，续租/孤儿对账统一走 task 行
-      await tx.$executeRaw(
-        Prisma.sql`
-          UPDATE task SET claimed_by = ${workerId},
-            claimed_until = DATE_ADD(NOW(), INTERVAL ${leaseSeconds} SECOND)
-          WHERE id = ${row.id}
-        `,
+      // manual（带外普通调用）：只翻执行行 + 打开始戳，不读不写 task 租约——
+      // 与定时 tick 的 skip/queue 约束彻底脱钩；存活证据改走 worker 心跳名单，
+      // 对账凭名单豁免。started_at 落库供名单公示前的宽限判定。
+      // 抢不到（status 已非 pending）则跳过，多实例仍恰好一次
+      const manualClaimed = await tx.$executeRaw(
+        Prisma.sql`UPDATE task_execution SET status = 'running', started_at = NOW() WHERE id = ${exec.id} AND status = 'pending'`,
       );
+      if (manualClaimed === 0) {
+        continue;
+      }
       items.push({
         kind: "manual",
+        trigger: "manual",
         task: toTaskDefinition(row),
         scheduledAt: new Date(exec.scheduledAt),
         executionId: exec.id,
@@ -763,15 +791,68 @@ export async function renewTaskLeases(
 /**
  * 孤儿执行对账（重启/周期调用）：worker 死亡遗留的 running 执行行 → 整定为 failed，
  * 并清掉其 task 上已过期的认领。**不重跑**（HTTP 可能已发出，避免双副作用）。
- * 幂等：只改仍为 running 的行；生命行（租约未过期/被活 worker 接管）不受影响。
+ * 两本账分开判：
+ * - scheduled/queued：看 task 租约（原逻辑；被活 worker 认领公示的同样放行，防认领公示竞态窗）。
+ * - manual（带外调用）：不看牌子，看活 worker 认领名单 + 60s 公示宽限（认领打戳，名单未公示前不判死）。
+ * 整定 failed 同步写通知 outbox（P0-4：与 finalize 同口径；worker 出事正是 failed 订阅要告警的时刻；
+ * 任务已删则只整定状态）。渲染失败走降级兜底，DB 失败则整行回滚下轮再判。
+ * 幂等：只改仍为 running 的行；生命行（租约未过期/被活 worker 认领）不受影响。
  */
-export async function reconcileOrphanExecutions(now = new Date()): Promise<number> {
+/** 活 worker 判定窗：心跳默认 10s，6 倍余量；心跳配得更疏的部署按需调大。 */
+const WORKER_LIVENESS_MS = 60_000;
+/** 带外 manual 的公示宽限：认领打戳后 60s 内即使名单未公示也不判死（含发版混合窗口）。 */
+const MANUAL_ORPHAN_GRACE_MS = 60_000;
+
+export async function reconcileOrphanExecutions(
+  now = new Date(),
+  workerStaleAfterMs = WORKER_LIVENESS_MS,
+): Promise<number> {
+  // 活 worker 的认领名单（manual 存活证据；advance 锁行等非数组直接跳过）
+  const liveLeases = await prisma.workerLease.findMany({
+    where: { lastHeartbeatAt: { gt: new Date(now.getTime() - workerStaleAfterMs) } },
+    select: { claimedRunIds: true },
+  });
+  const claimedAlive = new Set<string>();
+  for (const w of liveLeases) {
+    const ids = w.claimedRunIds as unknown;
+    if (!Array.isArray(ids)) {
+      continue;
+    }
+    for (const id of ids) {
+      if (typeof id === "string") {
+        claimedAlive.add(id);
+      }
+    }
+  }
   const orphans = await prisma.taskExecution.findMany({
     where: {
       status: "running",
       task: { is: { OR: [{ claimedUntil: { lt: now } }, { claimedUntil: null }] } },
     },
-    select: { id: true, taskId: true, startedAt: true },
+    select: {
+      id: true,
+      taskId: true,
+      startedAt: true,
+      createdAt: true,
+      trigger: true,
+      task: {
+        select: {
+          tenantId: true,
+          name: true,
+          recipients: true,
+          notifyOn: true,
+          webhookUrl: true,
+          systemUserId: true,
+          emailSubjectTemplate: true,
+          emailBodyTemplate: true,
+          emailSubjectTemplateFailed: true,
+          emailBodyTemplateFailed: true,
+          emailAttachmentUrlTemplate: true,
+          nextRunAt: true,
+          disabledReason: true,
+        },
+      },
+    },
     take: 200,
   });
   if (orphans.length === 0) {
@@ -779,16 +860,110 @@ export async function reconcileOrphanExecutions(now = new Date()): Promise<numbe
   }
   let handled = 0;
   for (const row of orphans) {
-    const updated = await prisma.taskExecution.updateMany({
-      where: { id: row.id, status: "running" },
-      data: {
-        status: "failed",
-        finishedAt: new Date(),
-        durationMs: row.startedAt ? Date.now() - row.startedAt.getTime() : null,
-        error: { class: "timeout", message: "interrupted: worker lease expired" },
-      },
+    if (row.trigger === "manual") {
+      // 带外调用不看牌子：活名单里有 → 还活着；打戳 60s 内 → 公示中；都不满足才是孤儿
+      const bornAt = (row.startedAt ?? row.createdAt)?.getTime() ?? 0;
+      if (claimedAlive.has(row.id) || now.getTime() - bornAt < MANUAL_ORPHAN_GRACE_MS) {
+        continue;
+      }
+    } else if (claimedAlive.has(row.id)) {
+      // 调度家族主要看牌子，但被活 worker 认领公示的同样放行（认领与公示的竞态窗）
+      continue;
+    }
+    const finishedAt = new Date();
+    // 措辞诚实：牌子过期≠活干砸了，只是失联；结果未知，不撒谎
+    const errorMessage = "interrupted: worker lease expired (execution may still be running)";
+    // 按当时任务配置组通知上下文（任务已删则只整定状态）
+    const t = row.task;
+    const notifyCtx: NotifyContext | null = t
+      ? {
+          tenantId: t.tenantId,
+          taskId: row.taskId,
+          taskName: t.name,
+          recipients: (t.recipients as string[]) ?? [],
+          notifyOn: (t.notifyOn as string[]) ?? [],
+          webhookUrl: t.webhookUrl,
+          nextRunAt: t.nextRunAt ?? null,
+          disabledReason: t.disabledReason ?? null,
+          webhookSecretBytes: null,
+          systemUserId: t.systemUserId,
+          emailSubjectTemplate: t.emailSubjectTemplate,
+          emailBodyTemplate: t.emailBodyTemplate,
+          emailSubjectTemplateFailed: t.emailSubjectTemplateFailed,
+          emailBodyTemplateFailed: t.emailBodyTemplateFailed,
+          emailAttachmentUrlTemplate: t.emailAttachmentUrlTemplate,
+        }
+      : null;
+    const summary: RunSummary | null = notifyCtx
+      ? {
+          executionId: row.id,
+          taskId: row.taskId,
+          taskName: notifyCtx.taskName,
+          status: "failed",
+          scheduledAt: row.startedAt ?? row.createdAt,
+          startedAt: row.startedAt,
+          finishedAt,
+          durationMs: row.startedAt ? finishedAt.getTime() - row.startedAt.getTime() : null,
+          errorMessage,
+        }
+      : null;
+    let prepared: PreparedOutbox | null = null;
+    let emailExpected = false;
+    let webhookExpected = false;
+    // Prisma Json 列不接受 null 字面量，无快照时用 DbNull
+    let notifySnapshot: Prisma.InputJsonValue | Prisma.NullTypes.DbNull = Prisma.DbNull;
+    if (notifyCtx && summary) {
+      ({ emailExpected, webhookExpected } = notificationExpectation(notifyCtx, "failed"));
+      notifySnapshot = buildNotifySnapshot(notifyCtx, summary) as unknown as Prisma.InputJsonValue;
+      try {
+        prepared = await prepareNotificationOutbox(notifyCtx, summary);
+      } catch (error) {
+        logger.error(
+          { err: (error as Error).message, run_id: row.id },
+          "reconcile render failed, using degraded fallback",
+        );
+        prepared = buildDegradedOutbox(
+          notifyCtx,
+          summary,
+          {
+            status: "failed",
+            startedAt: summary.startedAt ?? finishedAt,
+            finishedAt,
+            durationMs: summary.durationMs ?? 0,
+          },
+          errorMessage,
+          emailExpected,
+          webhookExpected,
+        );
+      }
+    }
+    const updated = await prisma.$transaction(async (tx) => {
+      const hit = await tx.taskExecution.updateMany({
+        where: { id: row.id, status: "running" },
+        data: {
+          status: "failed",
+          finishedAt,
+          durationMs: row.startedAt ? finishedAt.getTime() - row.startedAt.getTime() : null,
+          error: { class: "timeout", message: errorMessage },
+          emailExpected,
+          webhookExpected,
+          notifySnapshot,
+        },
+      });
+      if (hit.count === 0 || !notifyCtx || !summary) {
+        return hit.count;
+      }
+      try {
+        await writePreparedOutbox(notifyCtx, summary, prepared, tx);
+      } catch (error) {
+        // run_id 唯一：并发对账重复补单则忽略；其他错误回滚整行，下轮再判
+        if ((error as { code?: string }).code !== "P2002") {
+          throw error;
+        }
+      }
+      return hit.count;
     });
-    if (updated.count === 0) {
+    if (updated === 0) {
       continue;
     }
     handled += 1;
