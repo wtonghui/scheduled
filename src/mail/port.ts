@@ -8,11 +8,11 @@ import { SmtpMailService } from "./smtp-mail.service";
  * 适配器：smtp/http/pickup/json 由 MAIL_PROVIDER 选择（v1 默认 json，Phase 5 补充适配器）。
  */
 
-export interface MailAttachment {
-  filename: string;
-  content: Buffer;
-  contentType?: string;
-}
+export type MailAttachment =
+  /** 内存形态：relay 已下载好的字节（小文件/无 HEAD 长度时的回退）。 */
+  | { filename: string; content: Buffer; contentType?: string }
+  /** URL 形态：nodemailer 发送时流式拉取（HEAD content-length 门已过，不经 worker 内存）。 */
+  | { filename: string; href: string; contentType?: string };
 
 export interface MailRequest {
   to: string[];

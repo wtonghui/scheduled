@@ -141,6 +141,114 @@ async function toAttachment(
   return { filename: sanitizeAttachmentFilename(url), content: buf, contentType };
 }
 
+/** HEAD 只要头、不要体：fileUrl 的 content-length 门（比信上游 fileSize 靠谱）。 */
+const ATTACHMENT_HEAD_TIMEOUT_MS = 10_000;
+
+interface HeadAttachmentMeta {
+  /** 跳转终点（SSRF 复核过的最终 URL，href 透给 nodemailer 用它，少一跳）。 */
+  url: string;
+  /** content-length 解析值；缺失/非法为 -1（调用方回退 GET 流式）。 */
+  contentLength: number;
+  contentType?: string;
+}
+
+/**
+ * HEAD 探长度（手动跟跳转 + 逐跳 SSRF 复核，与 GET 同策略）。
+ * 非 2xx / HEAD 被拒(405/501) / 无长度 → null（调用方回退 GET 流式判）。
+ */
+async function headAttachmentMeta(startUrl: string): Promise<HeadAttachmentMeta | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ATTACHMENT_HEAD_TIMEOUT_MS);
+  try {
+    let current = startUrl;
+    for (let hop = 0; ; hop += 1) {
+      let res: Response;
+      try {
+        res = await fetch(current, {
+          method: "HEAD",
+          redirect: "manual",
+          signal: controller.signal,
+        });
+      } catch {
+        return null;
+      }
+      const location = res.headers.get("location");
+      if (res.status >= 300 && res.status < 400 && location) {
+        if (hop >= MAX_REDIRECTS) {
+          logger.warn({ url: startUrl }, "attachment HEAD too many redirects, skipping");
+          return null;
+        }
+        let nextUrl: string;
+        try {
+          nextUrl = new URL(location, current).toString();
+        } catch {
+          return null;
+        }
+        const hopCheck = await checkUrlForSsrf(nextUrl);
+        if (!hopCheck.ok) {
+          logger.warn(
+            { url: nextUrl, reason: hopCheck.reason },
+            "attachment HEAD redirect blocked by SSRF policy",
+          );
+          return null;
+        }
+        current = nextUrl;
+        continue;
+      }
+      // HEAD 被拒或非 2xx：不断言失败，交给 GET 回退（部分对象存储禁 HEAD 但放 GET）
+      if (!res.ok) {
+        return null;
+      }
+      const rawLength = res.headers.get("content-length");
+      const contentLength = rawLength == null ? -1 : Number(rawLength);
+      return {
+        url: current,
+        contentLength: Number.isFinite(contentLength) ? contentLength : -1,
+        contentType: res.headers.get("content-type") ?? undefined,
+      };
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 附件解析（href 优先）：
+ * HEAD content-length 门 → 有值且<=上限直接回 href（nodemailer 发送时流式拉，
+ * 不经 worker 内存）；超限回 null 走正文链接；无长度/HEAD 被拒回退 GET 下载成 Buffer。
+ */
+export async function resolveAttachment(
+  url: string,
+  inlineMaxBytes = config.ATTACHMENT_INLINE_MAX_BYTES,
+): Promise<MailAttachment | null> {
+  if (inlineMaxBytes <= 0) {
+    return null; // 纯链接模式
+  }
+  const meta = await headAttachmentMeta(url);
+  if (meta && meta.contentLength >= 0) {
+    if (meta.contentLength > inlineMaxBytes) {
+      // 长度可信且超限：连 body 都不碰，直接走链接（省带宽省槽位）
+      logger.warn(
+        { url, contentLength: meta.contentLength, inlineMaxBytes },
+        "attachment over inline limit via HEAD, link only",
+      );
+      return null;
+    }
+    const hrefCheck = await checkUrlForSsrf(meta.url);
+    if (!hrefCheck.ok) {
+      logger.warn({ url: meta.url, reason: hrefCheck.reason }, "attachment href blocked by SSRF");
+      return null;
+    }
+    return {
+      filename: sanitizeAttachmentFilename(meta.url),
+      href: meta.url,
+      ...(meta.contentType ? { contentType: meta.contentType } : {}),
+    };
+  }
+  // 无长度/HEAD 被拒：回退 GET 流式（老 downloadAttachment，同 SSRF + 计数上限）
+  return downloadAttachment(url, inlineMaxBytes);
+}
+
 /**
  * 邮件中继（US3 独立测试场景）：轮询 email_log(pending) → MailService.send → 状态机。
  * 幂等：run_id UNIQUE（enqueue 侧）+ in_progress 乐观认领（本侧）。
@@ -224,6 +332,12 @@ async function pickEmailBatch(limit: number, staleBefore: Date, now: Date) {
   return rows;
 }
 
+/** nodemailer href 拉取失败（发送时文件被换/过期/证书）：code=EFETCH，去附件重发保到达。 */
+function isAttachmentFetchError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "EFETCH";
+}
+
 export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promise<number> {
   const now = new Date();
   const staleBefore = new Date(now.getTime() - STALE_IN_PROGRESS_MS);
@@ -268,22 +382,31 @@ export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promis
     let failedProviderResponse: string | undefined;
     try {
       const to = JSON.parse(row.toAddress) as string[];
-      // 附件下载（有 attachment_url 才下载；失败不阻塞邮件投递）
+      // 附件解析（有 attachment_url 才解析；失败/null 不阻塞邮件投递）
+      // href 优先：HEAD 门过后 nodemailer 发送时流式拉，不经 worker 内存
       let attachments: MailAttachment[] | undefined;
       if (row.attachmentUrl) {
-        const att = await downloadAttachment(row.attachmentUrl);
+        const att = await resolveAttachment(row.attachmentUrl);
         if (att) {
           attachments = [att];
         }
       }
-      const result = await getMailService().send({
+      const baseMail = {
         to,
         subject: row.subject,
         html: row.html ?? "",
         text: row.text ?? "",
         externalRef: row.runId,
+      };
+      let result = await getMailService().send({
+        ...baseMail,
         ...(attachments ? { attachments } : {}),
       });
+      if (result.status !== "sent" && attachments && isAttachmentFetchError(result.error)) {
+        // href 发送时拉取失败（文件被换/过期/自签）：去附件重发一次，保正文链接照到
+        logger.warn({ run_id: row.runId }, "attachment href fetch failed, resending without it");
+        result = await getMailService().send({ ...baseMail });
+      }
       if (result.status !== "sent") {
         // 抛原始 error（P0-1 透传）：classifyError 据 code/responseCode 判重试还是死信；
         // 无透传时回退通用错误（= permanent，进 dead，老行为）。

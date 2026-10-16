@@ -405,7 +405,7 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 | `payload` | object | http 时必填 | 执行负载，字段见 [§4 数据模型](#data-models) |
 | `enabled` | boolean | 否 | 默认 `true` |
 | `maxAttempts` | int | 否 | 重试上限 1–10，默认 `3` |
-| `timeoutMs` | int | 否 | 单次超时 1000–3_600_000ms，默认 `30000` |
+| `timeoutMs` | int | 否 | 单次超时 1000–7_200_000ms（最长 120 分钟），默认 `30000` |
 | `recipients` | string[] | 否 | 终态邮件收件人；缺席/空数组=不发邮件（webhook 照发），默认 `[]` |
 | `notifyOn` | string[] | 否 | 仅控制邮件，默认 `["succeeded","failed"]` |
 | `webhookUrl` | string | 否 | 终态回调地址；有即每个终态必发（不受 `notifyOn` 约束），与 `payload.url` 同规则做 SSRF 校验 |

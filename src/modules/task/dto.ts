@@ -165,7 +165,7 @@ export const CreateTaskSchema = z
     payload: z.unknown(),
     enabled: z.boolean().default(true),
     maxAttempts: z.number().int().min(1).max(10).default(3),
-    timeoutMs: z.number().int().min(1000).max(3_600_000).default(30_000),
+    timeoutMs: z.number().int().min(1000).max(7_200_000).default(30_000),
     recipients: z
       .array(z.string().email("invalid recipient email"))
       // 选填：缺席/空数组=不要邮件通知（webhook 照发）；每项仍须合法邮箱
@@ -226,7 +226,7 @@ export const UpdateTaskSchema = z
     payload: z.unknown().optional(),
     enabled: z.boolean().optional(),
     maxAttempts: z.number().int().min(1).max(10).optional(),
-    timeoutMs: z.number().int().min(1000).max(3_600_000).optional(),
+    timeoutMs: z.number().int().min(1000).max(7_200_000).optional(),
     recipients: z.array(z.string().email("invalid recipient email")).optional(),
     notifyOn: z.array(NotifyOnSchema).optional(),
     webhookUrl: z.string().url().nullable().optional(),

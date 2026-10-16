@@ -54,7 +54,16 @@ export class SmtpMailService implements MailService {
           ? {
               attachments: req.attachments.map((a) => ({
                 filename: a.filename,
-                content: a.content,
+                // href 形态：nodemailer 发送时流式拉取（relay 已做 SSRF 逐跳复核 + HEAD 门）；
+                // 自签内网证书按附件透 tls（全局开关 SMTP_TLS_REJECT_UNAUTHORIZED=false 时）。
+                ...("href" in a
+                  ? {
+                      href: a.href,
+                      ...(config.SMTP_TLS_REJECT_UNAUTHORIZED === false
+                        ? { tls: { rejectUnauthorized: false } }
+                        : {}),
+                    }
+                  : { content: a.content }),
                 contentType: a.contentType,
               })),
             }

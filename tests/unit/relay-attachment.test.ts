@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { downloadAttachment, sanitizeAttachmentFilename } from "../../worker/relay";
+import {
+  downloadAttachment,
+  resolveAttachment,
+  sanitizeAttachmentFilename,
+} from "../../worker/relay";
 
 /**
  * P0-2：附件下载逐跳 SSRF 复核（fetch 全 stub，不出网；初始 URL 用字面 IP，
@@ -102,7 +106,8 @@ describe("downloadAttachment", () => {
         new Response(null, { status: 200, headers: { "content-length": String(11 * 1024 * 1024) } }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await expect(downloadAttachment(FILE_URL)).resolves.toBeNull();
+    // 显式 2MB 上限（默认已是 20MB，此处保原用例意图）
+    await expect(downloadAttachment(FILE_URL, 2 * 1024 * 1024)).resolves.toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -114,7 +119,7 @@ describe("downloadAttachment", () => {
   });
 
   it("link-only over inline limit via content-length (body never read)", async () => {
-    // 默认 2MB：3MB 声明直接跳过，连 body 都不读
+    // 显式 2MB 上限：3MB 声明直接跳过，连 body 都不读（默认已是 20MB）
     const fetchMock = vi.fn(
       async () =>
         new Response(null, {
@@ -123,7 +128,7 @@ describe("downloadAttachment", () => {
         }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await expect(downloadAttachment(FILE_URL)).resolves.toBeNull();
+    await expect(downloadAttachment(FILE_URL, 2 * 1024 * 1024)).resolves.toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -138,7 +143,8 @@ describe("downloadAttachment", () => {
       "fetch",
       vi.fn(async () => streamResponse(3 * 1024 * 1024, 512 * 1024)),
     );
-    await expect(downloadAttachment(FILE_URL)).resolves.toBeNull();
+    // 显式 2MB 上限（默认已是 20MB，此处保原用例意图）
+    await expect(downloadAttachment(FILE_URL, 2 * 1024 * 1024)).resolves.toBeNull();
   });
 
   it("streamed body within limit attaches", async () => {
@@ -164,6 +170,89 @@ describe("downloadAttachment", () => {
     const fetchMock = vi.fn(async () => fileResponse("x"));
     vi.stubGlobal("fetch", fetchMock);
     await expect(downloadAttachment(FILE_URL, 0)).resolves.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("resolveAttachment (HEAD content-length gate + href)", () => {
+  function headResponse(opts: {
+    length?: number;
+    type?: string;
+    status?: number;
+    location?: string;
+  }): Response {
+    const headers: Record<string, string> = {};
+    if (opts.length !== undefined) {
+      headers["content-length"] = String(opts.length);
+    }
+    if (opts.type) {
+      headers["content-type"] = opts.type;
+    }
+    if (opts.location) {
+      headers.location = opts.location;
+    }
+    return new Response(null, { status: opts.status ?? 200, headers });
+  }
+
+  it("returns href without GET when HEAD length within limit", async () => {
+    const fetchMock = vi.fn(async (_input: unknown, init?: { method?: string }) => {
+      if (init?.method === "HEAD") {
+        return headResponse({ length: 1024, type: "application/octet-stream" });
+      }
+      return fileResponse("should-not-download");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const att = await resolveAttachment(FILE_URL);
+    expect(att).toMatchObject({ href: FILE_URL, filename: "report.csv" });
+    // 只有 HEAD，没有 GET
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0]?.[1] as { method?: string })?.method).toBe("HEAD");
+  });
+
+  it("link-only when HEAD length over default 20MB (no GET)", async () => {
+    const fetchMock = vi.fn(async () => headResponse({ length: 21 * 1024 * 1024 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(resolveAttachment(FILE_URL)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to GET buffer when HEAD has no length", async () => {
+    const fetchMock = vi.fn(async (_input: unknown, init?: { method?: string }) => {
+      if (init?.method === "HEAD") {
+        return headResponse({});
+      }
+      return fileResponse("fallback-body");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const att = await resolveAttachment(FILE_URL);
+    expect(att && "content" in att && att.content.toString()).toBe("fallback-body");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back to GET buffer when HEAD is rejected (405)", async () => {
+    const fetchMock = vi.fn(async (_input: unknown, init?: { method?: string }) => {
+      if (init?.method === "HEAD") {
+        return headResponse({ status: 405 });
+      }
+      return fileResponse("get-ok");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const att = await resolveAttachment(FILE_URL);
+    expect(att && "content" in att && att.content.toString()).toBe("get-ok");
+  });
+
+  it("blocks HEAD redirect to metadata host without following", async () => {
+    // 真实服务 GET 同样会跳转：HEAD 被禁后回退的 GET 也在首跳被禁，零触达目标
+    const fetchMock = vi.fn(async () => redirectResponse("http://metadata.google.internal/x"));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(resolveAttachment(FILE_URL)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2); // HEAD 首跳 + 回退 GET 首跳
+  });
+
+  it("inline 0 is link-only without any fetch", async () => {
+    const fetchMock = vi.fn(async () => headResponse({ length: 10 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(resolveAttachment(FILE_URL, 0)).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
