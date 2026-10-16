@@ -498,13 +498,13 @@ curl http://localhost:3000/api/v1/tasks/cmt6yqpo50003m0vispoa9p9h \
 |------|------|------|
 | `version` | int | **必填**，当前版本号；冲突返回 `409` |
 | `name` | string | 任务名称 |
-| `cron` / `scheduleIntervalSeconds` / `runAt` | - | 切换调度方式（三选一；传 `null` 清除） |
+| `cron` / `scheduleIntervalSeconds` / `runAt` | - | 切换调度方式（三选一；传 `null` 清除；三者可互相转换，`nextRunAt` 按新类型重算，转一次任务时重复专属字段自动清空） |
 | `timezone` | string \| null | 传 `null` 恢复默认 |
 | `retryDelayMs` | int \| null | 传 `null` 恢复默认退避 |
-| `overlapPolicy` | string | `skip` / `queue` / `run`；一次任务禁配 |
+| `overlapPolicy` | string | `skip` / `queue` / `run`；一次任务仅允许 `skip`（显式默认值） |
 | `endsAt` / `maxRuns` | - | 截止时刻 / 总次数；一次任务禁配；传 `null` 清除 |
 | `startsAt` | string \| null | 开始时刻；一次任务禁配 |
-| `skipHolidays` | boolean | 一次任务禁配 |
+| `skipHolidays` | boolean | 到点遇假日跳过/顺延；一次任务可配（顺延/作废） |
 | `holidayPolicy` | string | `drop` / `postpone` |
 | `taskType` | string | `http` ↔ `noop` |
 | `payload` | object | 同创建任务 |
@@ -786,7 +786,7 @@ curl http://localhost:3000/api/v1/tasks/cmt6yqpo50003m0vispoa9p9h/email-logs?pag
 
 - **三选一**：`cron` / `scheduleIntervalSeconds` / `runAt` 必须恰好一个非空，否则 `400`。
 - **cron**：5 段 `分 时 日 月 周`、6 段（首位秒）或 7 段（Quartz 式 `秒 分 时 日 月 周 年`）；按 `timezone` 解析。
-- **一次性**：`runAt` 为 ISO 绝对时刻（须未来），到点跑一次后自动停用；不可配 `overlapPolicy` / `endsAt` / `maxRuns`。
+- **一次性**：`runAt` 为 ISO 绝对时刻（须未来），到点跑一次后自动停用；不可配 `endsAt` / `maxRuns` / `startsAt` 与非 `skip` 的 `overlapPolicy`；可配节假日（顺延/作废）。编辑时三者可互相转换（PATCH 只发新类型字段即可，`nextRunAt` 按新类型重算）。
 - **时区**：`timezone` 为 IANA 名（默认 `Asia/Shanghai`），仅 cron/runAt 有效；固定间隔带 `timezone` 直接 `400`。
 - **重试**：`maxAttempts` 为同次调度内总尝试次数（含初试）；`retryDelayMs` 为重试间隔基线（抖动退避×2，封顶取 30s 与基线较大者）；空=默认退避。
 - **开始时间**：`startsAt` 为 ISO 绝对时刻（须未来，仅 cron/interval）；首跑从此起算；与 `runAt` 互斥。
@@ -818,7 +818,7 @@ curl http://localhost:3000/api/v1/tasks/<task-id> \
 
 `disabledReason` 取值：`manual` 手动停止 / `run_once_done` 仅执行一次自动停止 / `ends_at` 到截止时间停止 / `max_runs` 到最大执行次数停止 / `no_future_schedule` 无未来计划 / `unknown` 历史未知。启用中三字段为 null。
 
-**配额复活**：`consumedRuns` 是单调账本，编辑任务不会顺手清零。复活走 `PATCH /api/v1/tasks/:id` 显式 `resetConsumedRuns: true`（只能传 `true`，仅停用态可调，记审计日志），常与 `enabled: true` 同包一次提交、原子复活：
+**配额复活**：`consumedRuns` 是单调账本，同类型编辑不会顺手清零；但**调度类型切换**（`cron`/`interval`/`runAt` 互转）会随新 regime 自动归零（记 info 审计）。复活走 `PATCH /api/v1/tasks/:id` 显式 `resetConsumedRuns: true`（只能传 `true`，仅停用态可调，记审计日志），常与 `enabled: true` 同包一次提交、原子复活：
 
 ```bash
 curl -X PATCH http://localhost:3000/api/v1/tasks/<task-id> \

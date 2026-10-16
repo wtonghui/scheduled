@@ -253,4 +253,58 @@ describe("UpdateTaskSchema schedule fields", () => {
       }).success,
     ).toBe(true);
   });
+
+  it("accepts explicit-null schedule conversions both ways (edit-form shape)", () => {
+    // once → cron：新类型非空、其余显式 null（编辑页 save 映射口径）
+    expect(
+      UpdateTaskSchema.safeParse({
+        cron: "0 0 * * *",
+        scheduleIntervalSeconds: null,
+        runAt: null,
+        version: 1,
+      }).success,
+    ).toBe(true);
+    // cron → once
+    expect(
+      UpdateTaskSchema.safeParse({
+        cron: null,
+        scheduleIntervalSeconds: null,
+        runAt: "2099-01-01T09:00:00+08:00",
+        version: 1,
+      }).success,
+    ).toBe(true);
+    // once → interval
+    expect(
+      UpdateTaskSchema.safeParse({
+        cron: null,
+        scheduleIntervalSeconds: 3600,
+        runAt: null,
+        version: 1,
+      }).success,
+    ).toBe(true);
+  });
+
+  it("accepts minimal single-field schedule switches", () => {
+    expect(UpdateTaskSchema.safeParse({ cron: "0 9 * * *", version: 1 }).success).toBe(true);
+    expect(UpdateTaskSchema.safeParse({ scheduleIntervalSeconds: 60, version: 1 }).success).toBe(
+      true,
+    );
+  });
+
+  it("treats overlapPolicy:'skip' as a no-op with runAt, still rejects queue", () => {
+    expect(
+      UpdateTaskSchema.safeParse({
+        runAt: "2099-01-01T09:00:00+08:00",
+        overlapPolicy: "skip",
+        version: 1,
+      }).success,
+    ).toBe(true);
+    expect(
+      UpdateTaskSchema.safeParse({
+        runAt: "2099-01-01T09:00:00+08:00",
+        overlapPolicy: "queue",
+        version: 1,
+      }).success,
+    ).toBe(false);
+  });
 });

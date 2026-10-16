@@ -705,11 +705,70 @@ export async function update(
     }
   }
 
-  // 重算 next_run_at（生效调度 = 传入覆盖既有；传入新调度会清掉其它调度字段，保持三选一）
+  // PATCH 三段式：①传参覆盖 → ②缺席继承既有 → ③与新类型不兼容的清空。
+  // 调度三元组互斥：补丁里的非空调度值即一次类型切换（cron/interval/runAt 互相转换），
+  // 其余两类不得继承、隐式清空——否则旧 runAt 残留会因 runAt 优先导致 nextRunAt 沿用旧时刻。
+  // 补丁里没有非空调度值 → 三元组整体沿用既有（其中显式 null 视为清除该字段）。
   let nextRunAt: Date | null | undefined;
   const scheduleTouched = "cron" in data || "scheduleIntervalSeconds" in data || "runAt" in data;
+  // 既有类型（DB 三选一不变式，必居其一）
+  const existingKind: "runAt" | "cron" | "interval" | null = existing.runAt
+    ? "runAt"
+    : existing.cron
+      ? "cron"
+      : existing.scheduleIntervalSeconds != null
+        ? "interval"
+        : null;
+  // 第一段+第二段：纯计算，无副作用
+  const patchHasCron = typeof data.cron === "string";
+  const patchHasInterval = typeof data.scheduleIntervalSeconds === "number";
+  const patchHasRunAt = typeof data.runAt === "string";
+  let effCron: string | null;
+  let effInterval: number | null;
+  let effRunAt: Date | null;
+  if (patchHasCron || patchHasInterval || patchHasRunAt) {
+    // 类型切换：补丁唯一的非空值定新类型（DTO 已保证互斥），其余两类置空
+    effCron = patchHasCron ? (data.cron as string) : null;
+    effInterval = patchHasInterval ? (data.scheduleIntervalSeconds as number) : null;
+    effRunAt = patchHasRunAt ? new Date(data.runAt as string) : null;
+  } else {
+    // 未切换：沿用既有，显式 null 视为清除该字段
+    effCron = data.cron === null ? null : existing.cron;
+    effInterval = data.scheduleIntervalSeconds === null ? null : existing.scheduleIntervalSeconds;
+    effRunAt = data.runAt === null ? null : existing.runAt;
+  }
+  const effKind = effRunAt ? "runAt" : effCron ? "cron" : effInterval ? "interval" : null;
+  // 同类型改表达式/改规则不算切换；配额账本归属旧 regime，切换时 consumedRuns 随之归零
+  const kindSwitched = effKind !== null && existingKind !== null && effKind !== existingKind;
+  // 三元组完整性：补丁动了调度（传参/显式清空）却凑不出恰好一个 → 400
+  if (scheduleTouched && !effKind) {
+    throw new AppError(
+      400,
+      "VALIDATION",
+      "exactly one of cron, scheduleIntervalSeconds or runAt is required",
+    );
+  }
+  // 第三段之校验：结束规则/重叠策略/开始时刻仅重复调度可配。只看补丁显式非 noop 值
+  // （null/缺席=未传，全量序列化客户端会顺手带 null，不触发；overlapPolicy:"skip"
+  // 是一次任务的合法取值，同样放行；skipHolidays/holidayPolicy 是一次任务允许的，
+  // 永不触发）。注意不经 policyTouched——否则 maxRuns/overlapPolicy 单独出现将绕过
+  // 校验直接落库（policyTouched 只含影响 nextRunAt 重算的 key）。
+  const endRuleExplicit =
+    (data.endsAt !== undefined && data.endsAt !== null) ||
+    (data.maxRuns !== undefined && data.maxRuns !== null) ||
+    (data.overlapPolicy !== undefined && data.overlapPolicy !== "skip") ||
+    (data.startsAt !== undefined && data.startsAt !== null);
+  if (endRuleExplicit && effKind === "runAt") {
+    throw new AppError(
+      400,
+      "VALIDATION",
+      "run-once tasks take no end rules, startsAt or overlap policy",
+    );
+  }
   // 生效时区：仅 cron 调度有意义；切到 interval/runAt 时归位默认，避免过期值误导
   let timezoneToStore: string | undefined;
+  // nextRunAt 重算触发条件：只含影响下次时刻的 key（maxRuns/overlapPolicy 不影响时刻，
+  // 单独出现不重算——否则 interval 任务改个 maxRuns 会把下次 tick 推后到 now+N）。
   const policyTouched =
     scheduleTouched ||
     "timezone" in data ||
@@ -718,21 +777,6 @@ export async function update(
     "holidayPolicy" in data ||
     "endsAt" in data;
   if (policyTouched) {
-    const effCron = data.cron !== undefined ? data.cron : existing.cron;
-    const effInterval =
-      data.scheduleIntervalSeconds !== undefined
-        ? data.scheduleIntervalSeconds
-        : existing.scheduleIntervalSeconds;
-    const effRunAt =
-      data.runAt !== undefined ? (data.runAt ? new Date(data.runAt) : null) : existing.runAt;
-    const effKind = effRunAt ? "runAt" : effCron ? "cron" : effInterval ? "interval" : null;
-    if (!effKind) {
-      throw new AppError(
-        400,
-        "VALIDATION",
-        "exactly one of cron, scheduleIntervalSeconds or runAt is required",
-      );
-    }
     if (
       data.timezone !== undefined &&
       data.timezone !== null &&
@@ -743,22 +787,6 @@ export async function update(
         400,
         "VALIDATION",
         "timezone is only meaningful with cron or runAt (fixed intervals carry no wall-clock)",
-      );
-    }
-    // 结束规则/重叠策略/开始时刻/节假日仅重复调度可配；单独出现时按既有调度校验（一次任务 → 400）。
-    // 空值（null）视为未传：全量序列化客户端会顺手带 null 字段，不应触发 400。
-    const endRuleTouched =
-      (data.endsAt !== undefined && data.endsAt !== null) ||
-      (data.maxRuns !== undefined && data.maxRuns !== null) ||
-      "overlapPolicy" in data ||
-      (data.startsAt !== undefined && data.startsAt !== null) ||
-      "skipHolidays" in data ||
-      "holidayPolicy" in data;
-    if (endRuleTouched && effKind === "runAt") {
-      throw new AppError(
-        400,
-        "VALIDATION",
-        "run-once tasks take no end rules, startsAt, holiday rules or overlap policy",
       );
     }
     const effSkipHolidays =
@@ -854,15 +882,20 @@ export async function update(
       }
     }
     // 重启用 fail-fast：有问题的复活直接 400，不进“启用又立刻死”循环。
-    // 判的是生效后值（重置/同包新规则都已折入），与创建校验同口径。
-    if (effectiveMaxRuns != null && effectiveConsumed >= effectiveMaxRuns) {
+    // 判的是转换后账本（重置/同包新规则/类型切换都已折入），与创建校验同口径：
+    // 转一次任务时 maxRuns/endsAt 本次即被清空（检查无意义）；类型切换时 consumedRuns
+    // 归零（新 regime 从 0 起算），不得拿旧账本拦复活。
+    const postSwitchMaxRuns = effKind === "runAt" && policyTouched ? null : effectiveMaxRuns;
+    const postSwitchEndsAt = effKind === "runAt" && policyTouched ? null : effectiveEndsAt;
+    const postSwitchConsumed = kindSwitched ? 0 : effectiveConsumed;
+    if (postSwitchMaxRuns != null && postSwitchConsumed >= postSwitchMaxRuns) {
       throw new AppError(
         400,
         "VALIDATION",
-        `quota exhausted (consumed ${effectiveConsumed}/${effectiveMaxRuns}): raise maxRuns or reset quota first`,
+        `quota exhausted (consumed ${postSwitchConsumed}/${postSwitchMaxRuns}): raise maxRuns or reset quota first`,
       );
     }
-    if (effectiveEndsAt && nextRunAt && effectiveEndsAt.getTime() <= nextRunAt.getTime()) {
+    if (postSwitchEndsAt && nextRunAt && postSwitchEndsAt.getTime() <= nextRunAt.getTime()) {
       throw new AppError(400, "VALIDATION", "endsAt is before the first scheduled run");
     }
     // 重启用清空停用原因三字段
@@ -902,6 +935,13 @@ export async function update(
       ...(data.startsAt !== undefined && {
         startsAt: data.startsAt ? new Date(data.startsAt) : null,
       }),
+      // 转成一次任务：重复调度专属字段（endsAt/maxRuns/startsAt/overlapPolicy）不许残留
+      // （补丁显式非空值已在上面 400；缺席/null 一律归位，避免“一次任务带结束规则”
+      // 的非法行）。skipHolidays 系一次任务允许的，予以保留。仅调度相关补丁才写，
+      // 纯改名之类的补丁不碰这些列。
+      ...(effKind === "runAt" && policyTouched
+        ? { endsAt: null, maxRuns: null, startsAt: null, overlapPolicy: "skip" }
+        : {}),
       ...(data.skipHolidays !== undefined && { skipHolidays: data.skipHolidays }),
       ...(data.holidayPolicy !== undefined && { holidayPolicy: data.holidayPolicy }),
       ...(data.taskType !== undefined && { taskType: data.taskType }),
@@ -913,6 +953,10 @@ export async function update(
       ...(stopFields ?? {}),
       // 配额清零与其它写入同一语句（version 谓词），原子提交
       ...(resettingQuota && { consumedRuns: 0 }),
+      // 类型切换：配额账本归属旧调度 regime，consumedRuns 归零（新 regime 从 0 起算；
+      // 同类型编辑不断账）。与其它写入同一语句原子提交；这是转换副作用，无需停用态。
+      //（kindSwitched 蕴含 policyTouched：切换必带调度 key）
+      ...(kindSwitched ? { consumedRuns: 0 } : {}),
       ...(data.maxAttempts !== undefined && { maxAttempts: data.maxAttempts }),
       ...(data.timeoutMs !== undefined && { timeoutMs: data.timeoutMs }),
       ...(data.recipients !== undefined && {
@@ -959,6 +1003,19 @@ export async function update(
         consumed_before: Number(existing.consumedRuns ?? 0),
       },
       "quota reset",
+    );
+  }
+  if (kindSwitched && !resettingQuota) {
+    // 类型切换附带的账本归零（转换副作用，非显式重置）：记 info 供运维追溯，
+    // 避免“配额怎么自己变 0 了”的疑惑；显式重置已在上面记过 warn，不重复。
+    logger.info(
+      {
+        task_id: id,
+        actor: opts.actorTokenId ?? null,
+        consumed_before: Number(existing.consumedRuns ?? 0),
+        schedule_to: effKind,
+      },
+      "quota reset on schedule-type switch",
     );
   }
   return { ...toView(row), upcoming: await safeUpcomingForRow(row) };

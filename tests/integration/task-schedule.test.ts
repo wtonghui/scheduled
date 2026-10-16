@@ -172,20 +172,173 @@ describe("task schedule extensions (integration)", () => {
         maxRuns: 3,
         version: created.version,
       }),
-    // 真值（maxRuns: 3）在 DTO 层先被拦（message 为 invalid task input），照样 400
+      // 真值（maxRuns: 3）在 DTO 层先被拦（message 为 invalid task input），照样 400
     ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
-    // 显式非空值走 service 层排斥校验（DTO 的 !! 放行 false，service 按 key 存在性拦）
+    // 显式 noop 值（skipHolidays:false / overlapPolicy:"skip"）视为未传，直接放行；
+    // 真正的结束规则单独贴到一次任务上，仍由 service 按生效值 400
+    const asNoop = await taskService.update(tenantId, created.id, {
+      runAt: new Date(Date.now() + 7_200_000).toISOString(),
+      skipHolidays: false,
+      overlapPolicy: "skip",
+      version: created.version,
+    });
+    expect(asNoop.runAt?.toISOString()).toBe(new Date(asNoop.nextRunAt as Date).toISOString());
+    await expect(
+      taskService.update(tenantId, created.id, { maxRuns: 3, version: asNoop.version }),
+    ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
     await expect(
       taskService.update(tenantId, created.id, {
-        runAt: new Date(Date.now() + 7_200_000).toISOString(),
-        skipHolidays: false,
-        version: created.version,
+        overlapPolicy: "queue",
+        version: asNoop.version,
       }),
-    ).rejects.toMatchObject({
-      code: "VALIDATION",
-      status: 400,
-      message: "run-once tasks take no end rules, startsAt, holiday rules or overlap policy",
+    ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
+    await expect(
+      taskService.update(tenantId, created.id, {
+        endsAt: new Date(Date.now() + 9_000_000).toISOString(),
+        version: asNoop.version,
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
+  });
+
+  it("update runAt→cron (minimal and edit-form shape) converts both ways", async () => {
+    const runAt = new Date(Date.now() + 3_600_000).toISOString();
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "once-to-cron",
+      runAt,
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
     });
+    // 类型切换清配额账本：先直连置数模拟旧 regime 残留
+    await prisma.task.update({ where: { id: created.id }, data: { consumedRuns: 5 } });
+    // 最小补丁：只发新类型，旧 runAt 不得残留，nextRunAt 按 cron 重算（非旧时刻）
+    const toCron = await taskService.update(tenantId, created.id, {
+      cron: "0 9 * * *",
+      version: created.version,
+    });
+    expect(toCron.cron).toBe("0 9 * * *");
+    expect(toCron.runAt).toBeNull();
+    expect(toCron.scheduleIntervalSeconds).toBeNull();
+    expect(toCron.consumedRuns).toBe(0);
+    expect((toCron.nextRunAt as Date).getTime()).toBeGreaterThan(Date.now());
+    expect((toCron.nextRunAt as Date).getTime()).not.toBe(new Date(runAt).getTime());
+    // 编辑页全量形状（含显式 null + skipHolidays:false + overlapPolicy:skip）同样 200
+    const back = await taskService.update(tenantId, toCron.id, {
+      name: "once-to-cron",
+      cron: "0 10 * * *",
+      scheduleIntervalSeconds: null,
+      runAt: null,
+      timezone: "Asia/Shanghai",
+      retryDelayMs: null,
+      overlapPolicy: "skip",
+      endsAt: null,
+      maxRuns: null,
+      startsAt: null,
+      skipHolidays: false,
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+      notifyOn: ["succeeded", "failed"],
+      webhookUrl: null,
+      version: toCron.version,
+    });
+    expect(back.cron).toBe("0 10 * * *");
+    expect(back.runAt).toBeNull();
+  });
+
+  it("update runAt→interval clears runAt and recomputes nextRunAt", async () => {
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "once-to-interval",
+      runAt: new Date(Date.now() + 3_600_000).toISOString(),
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    const before = Date.now();
+    const updated = await taskService.update(tenantId, created.id, {
+      scheduleIntervalSeconds: 3600,
+      version: created.version,
+    });
+    expect(updated.scheduleIntervalSeconds).toBe(3600);
+    expect(updated.cron).toBeNull();
+    expect(updated.runAt).toBeNull();
+    // 顺延语义：now+3600s，前后脚容差 60s
+    expect((updated.nextRunAt as Date).getTime()).toBeGreaterThanOrEqual(before + 3_540_000);
+  });
+
+  it("update cron(with end rules)→runAt clears repeat-only fields", async () => {
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "cron-to-once",
+      cron: "0 9 * * *",
+      overlapPolicy: "queue",
+      endsAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+      maxRuns: 100,
+      startsAt: new Date(Date.now() + 3_600_000).toISOString(),
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    await prisma.task.update({ where: { id: created.id }, data: { consumedRuns: 7 } });
+    // 最小补丁：只发新 runAt，旧重复专属字段不得残留（转换即清理，不 400），账本归零
+    const runAt = new Date(Date.now() + 7_200_000).toISOString();
+    const updated = await taskService.update(tenantId, created.id, {
+      runAt,
+      version: created.version,
+    });
+    expect(updated.runAt?.toISOString()).toBe(new Date(runAt).toISOString());
+    expect(updated.cron).toBeNull();
+    expect(updated.scheduleIntervalSeconds).toBeNull();
+    expect(updated.endsAt).toBeNull();
+    expect(updated.maxRuns).toBeNull();
+    expect(updated.startsAt).toBeNull();
+    expect(updated.overlapPolicy).toBe("skip");
+    expect(updated.consumedRuns).toBe(0);
+    expect(updated.nextRunAt?.toISOString()).toBe(new Date(runAt).toISOString());
+  });
+
+  it("same-kind edit keeps the quota ledger (cron expression change)", async () => {
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "same-kind-quota",
+      cron: "0 9 * * *",
+      maxRuns: 100,
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    await prisma.task.update({ where: { id: created.id }, data: { consumedRuns: 7 } });
+    const updated = await taskService.update(tenantId, created.id, {
+      cron: "0 10 * * *",
+      version: created.version,
+    });
+    expect(updated.cron).toBe("0 10 * * *");
+    expect(updated.maxRuns).toBe(100);
+    expect(updated.consumedRuns).toBe(7);
+  });
+
+  it("quota-exhausted disabled task converts to runAt and enables (post-switch ledger)", async () => {
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "exhausted-convert",
+      cron: "0 9 * * *",
+      maxRuns: 1,
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    await prisma.task.update({
+      where: { id: created.id },
+      data: { consumedRuns: 1, enabled: false },
+    });
+    // 转换后 maxRuns 被清空、账本归零：不得拿旧账本拦复活
+    const runAt = new Date(Date.now() + 7_200_000).toISOString();
+    const updated = await taskService.update(tenantId, created.id, {
+      runAt,
+      enabled: true,
+      version: created.version,
+    });
+    expect(updated.enabled).toBe(true);
+    expect(updated.runAt?.toISOString()).toBe(new Date(runAt).toISOString());
+    expect(updated.maxRuns).toBeNull();
+    expect(updated.consumedRuns).toBe(0);
   });
 
   it("update timezone on interval task → 400", async () => {

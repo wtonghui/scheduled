@@ -118,6 +118,8 @@ export default function EditTaskPage() {
     // 生效调度与后端同口径（runAt 优先）：一次任务不发重复调度专属字段，
     // 否则命中 400（run-once takes no end rules...）。可 null 的三个显式传 null，
     // 以便 cron→runAt 切换时清掉旧值；不可 null 的三个直接省略（保留既有）。
+    // 一次任务的节假日选项（skipHolidays 显式透传，holidayPolicy 随之）：
+    // 后端允许单次顺延/作废（与重复任务同口径），false 不再触发排斥校验。
     const isRunOnce = !!values.runAt;
     await api.patch<TaskDetail>(`/api/v1/tasks/${id}`, {
       name: values.name,
@@ -127,7 +129,17 @@ export default function EditTaskPage() {
       timezone: values.timezone ?? null,
       retryDelayMs: values.retryDelayMs ?? null,
       ...(isRunOnce
-        ? { endsAt: null, maxRuns: null, startsAt: null }
+        ? {
+            endsAt: null,
+            maxRuns: null,
+            startsAt: null,
+            // 一次任务允许节假日顺延/作废（与重复任务同口径）：开关显式透传，
+            // 策略仅在打开时随附（关闭时省略，避免 holidayPolicy-without-skip 400）
+            skipHolidays: values.skipHolidays ?? false,
+            ...(values.skipHolidays && values.holidayPolicy
+              ? { holidayPolicy: values.holidayPolicy }
+              : {}),
+          }
         : {
             ...(values.overlapPolicy ? { overlapPolicy: values.overlapPolicy } : {}),
             endsAt: values.endsAt ?? null,

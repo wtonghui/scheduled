@@ -280,14 +280,15 @@ export const UpdateTaskSchema = z
   .refine(
     (d) => {
       // 同包携带 runAt + 结束规则/重叠策略/开始时刻 → 直接拒绝；节假日允许（单次顺延/作废）；
-      // 单独出现由 service 按既有调度校验
+      // 单独出现由 service 按生效调度校验。
+      // overlapPolicy:"skip" 是一次任务的合法取值（显式默认），视为未传。
       const hasRunAt = "runAt" in d && !!d.runAt;
       if (!hasRunAt) {
         return true;
       }
       const hasEndsAt = "endsAt" in d && !!d.endsAt;
       const hasMaxRuns = "maxRuns" in d && !!d.maxRuns;
-      const hasOverlap = "overlapPolicy" in d && !!d.overlapPolicy;
+      const hasOverlap = "overlapPolicy" in d && !!d.overlapPolicy && d.overlapPolicy !== "skip";
       const hasStartsAt = "startsAt" in d && !!d.startsAt;
       return !(hasEndsAt || hasMaxRuns || hasOverlap || hasStartsAt);
     },
