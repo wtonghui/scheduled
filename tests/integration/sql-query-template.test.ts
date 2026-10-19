@@ -152,7 +152,9 @@ describe("SQL 定时查询邮件模板端到端", () => {
     expect(emails).toHaveLength(1);
     expect(emails[0]!.subject).toBe("【SQL定时查询】任务名 · 失败");
     expect(emails[0]!.html).toContain("失败原因：SQL 执行超时");
-    expect(emails[0]!.html).toContain("查看：http://www.xxx.com/yyy/zzz");
+    // 美化器把"查看：URL"按钮化（裸 URL 只保留在纯文本版，可拷贝）
+    expect(emails[0]!.html).toContain('href="http://www.xxx.com/yyy/zzz"');
+    expect(emails[0]!.text).toContain("查看：http://www.xxx.com/yyy/zzz");
     expect(emails[0]!.html).not.toContain("成功正文");
   });
 });

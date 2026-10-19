@@ -230,4 +230,31 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
     );
     expect(out.text).toContain("点击查看本次执行详情：http://www.xxx.com/yyy/zzz");
   });
+
+  it("clamps oversized interpolated body/subject instead of poisoning finalize (P2000 regression)", async () => {
+    // 复现 2026-10-19 生产事故：结果数据插值后正文超过列容量 → emailLog.create P2000
+    // → 终态+通知同事务失败 → 执行行卡 running。钳制后必须可落库且留截断痕。
+    const hugeResult = {
+      ...summary,
+      result: {
+        status: 200,
+        redirects: [],
+        attempt: 1,
+        data: {
+          code: 200,
+          msg: "ok",
+          data: { rows: "x".repeat(1_100_000) },
+        },
+      },
+    };
+    const out = await renderTaskEmail(hugeResult, {
+      subject: "结果 — {rows}",
+      body: "查询结果：{rows}",
+    });
+    // 美化器会在正文后追加按钮页脚，故用 toContain 而非 endsWith；长度留页脚余量
+    expect(out.html.length).toBeLessThanOrEqual(1_000_000 + 8192);
+    expect(out.html).toContain("[内容过长已截断]");
+    expect(out.text.endsWith("[内容过长已截断]")).toBe(true);
+    expect(out.subject.length).toBeLessThanOrEqual(255);
+  });
 });

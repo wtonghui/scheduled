@@ -388,6 +388,38 @@ function stripHtml(html: string): string {
     .trim();
 }
 
+/**
+ * 邮件正文/标题钳制：结果数据经模板插值后体量不可控，超大正文会触发
+ * P2000（列容量超限）——终态与通知同事务，通知建不出来 = 终态写不出 =
+ * 执行行卡 running 交对账误判。列已升 MEDIUMTEXT，此处再按字符数钳制
+ * （1M 字符 ≤ 4MB UTF-8，远低于列容量，也在 SMTP 实践限制内），
+ * 截断留痕，保证 finalize 永不被通知内容毒死。
+ */
+const EMAIL_BODY_MAX_CHARS = 1_000_000;
+const EMAIL_SUBJECT_MAX_CHARS = 255;
+
+function clampEmailBody(value: string, logTag: { taskId?: string; runId?: string }): string {
+  if (value.length <= EMAIL_BODY_MAX_CHARS) {
+    return value;
+  }
+  logger.warn(
+    { logTag, chars: value.length, cap: EMAIL_BODY_MAX_CHARS },
+    "email body truncated by safety clamp (oversized interpolated result)",
+  );
+  return `${value.slice(0, EMAIL_BODY_MAX_CHARS)}\n\n[内容过长已截断]`;
+}
+
+function clampEmailSubject(value: string, logTag: { taskId?: string; runId?: string }): string {
+  if (value.length <= EMAIL_SUBJECT_MAX_CHARS) {
+    return value;
+  }
+  logger.warn(
+    { logTag, chars: value.length, cap: EMAIL_SUBJECT_MAX_CHARS },
+    "email subject truncated by safety clamp",
+  );
+  return value.slice(0, EMAIL_SUBJECT_MAX_CHARS);
+}
+
 /** href 属性转义（附件 URL 进正文兜底链接用）。 */
 function escapeHtmlAttr(value: string): string {
   return value
@@ -470,7 +502,7 @@ export async function renderTaskEmail(
   const subjectTemplate = failed
     ? (templates?.subjectFailed ?? templates?.subject)
     : templates?.subject;
-  const subject = subjectTemplate
+  let subject = subjectTemplate
     ? renderTemplate(subjectTemplate, ctx, logTag)
     : emailSubject(summary.taskName, summary.status);
 
@@ -496,6 +528,11 @@ export async function renderTaskEmail(
     html = await render(email);
     text = await render(email, { plainText: true });
   }
+
+  // 钳制在两条渲染路径汇合后统一做（自定义模板 / 默认 React 邮件），见上方说明
+  html = clampEmailBody(html, logTag);
+  text = clampEmailBody(text, logTag);
+  subject = clampEmailSubject(subject, logTag);
 
   // 附件 URL：显式模板优先；无模板时结果有 fileUrl 即默认附件
   // （产品语义：有结果文件即按大小门判定贴/链，不依赖任务参数是否配置）

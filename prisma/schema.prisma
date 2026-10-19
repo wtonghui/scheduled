@@ -145,8 +145,8 @@ model EmailLog {
   tenantId         String        @map("tenant_id")
   toAddress        String        @map("to_address") @db.Text
   subject          String        @db.VarChar(255)
-  html             String?       @db.Text // 渲染后 HTML（outbox 持久化，中继不依赖任务行）
-  text             String?       @db.Text // 渲染后纯文本
+  html             String?       @db.MediumText // 渲染后 HTML（outbox 持久化，中继不依赖任务行）；TEXT 64KB 曾被结果插值撑爆（P2000 毒死终态），升 MEDIUMTEXT
+  text             String?       @db.MediumText // 渲染后纯文本（同上）
   status           EmailStatus   @default(pending)
   attempts         Int           @default(0)
   maxAttempts      Int           @default(5) @map("max_attempts")
