@@ -83,6 +83,11 @@ export const archiveMovedTotal = new Counter({
   labelNames: ["table"],
 });
 
+export const orphanReconciledTotal = new Counter({
+  name: "scheduled_orphan_reconciled_total",
+  help: "running executions reconciled to failed (past hard_deadline_at: provably no longer alive)",
+});
+
 export const webhookBreakersOpen = new Gauge({
   name: "scheduled_webhook_breakers_open",
   help: "currently open webhook per-host breakers (shared across pods when backed by Redis)",

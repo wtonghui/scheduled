@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveAttachmentName } from "../../src/lib/attachment";
+import { config } from "../../src/lib/config";
 import {
   downloadAttachment,
   resolveAttachment,
@@ -62,9 +64,41 @@ describe("sanitizeAttachmentFilename", () => {
   });
 });
 
+describe("resolveAttachmentName (fileName 优先 → fileUrl 兜底，缺后缀补齐)", () => {
+  it("prefers explicit fileName, extension merged from fileUrl", () => {
+    expect(resolveAttachmentName("季度报表", "http://x/a/b/data.csv?sig=1")).toBe("季度报表.csv");
+  });
+
+  it("fileName with its own extension stays intact", () => {
+    expect(resolveAttachmentName("报表.FINAL.pdf", "http://x/a/data.csv")).toBe("报表.FINAL.pdf");
+    expect(resolveAttachmentName("数据出.csv", "http://x/a/data.xz")).toBe("数据出.csv");
+  });
+
+  it("dot-in-middle business names are not treated as extension", () => {
+    expect(resolveAttachmentName("报告.v1::最终", "http://x/a/data.csv")).toBe("报告.v1::最终.csv");
+    expect(resolveAttachmentName("报告.v1::最终", null)).toBe("报告.v1::最终");
+  });
+
+  it("falls back to URL last segment when fileName missing", () => {
+    expect(resolveAttachmentName(null, "http://x/a/b/data.csv?sig=1")).toBe("data.csv");
+  });
+
+  it("null when neither given (no attachment intended)", () => {
+    expect(resolveAttachmentName(null, null)).toBeNull();
+    expect(resolveAttachmentName("", "")).toBeNull();
+  });
+
+  it("blank-ish fileName counts as missing (hand over to URL)", () => {
+    expect(resolveAttachmentName("   ", "http://x/a/f.txt")).toBe("f.txt");
+  });
+});
+
 describe("downloadAttachment", () => {
   it("downloads a direct 200", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => fileResponse("a,b\n1,2\n")));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => fileResponse("a,b\n1,2\n")),
+    );
     const att = await downloadAttachment(FILE_URL);
     expect(att?.filename).toBe("report.csv");
     expect(att?.content.toString()).toBe("a,b\n1,2\n");
@@ -103,7 +137,10 @@ describe("downloadAttachment", () => {
   it("rejects oversize via content-length without reading body", async () => {
     const fetchMock = vi.fn(
       async () =>
-        new Response(null, { status: 200, headers: { "content-length": String(11 * 1024 * 1024) } }),
+        new Response(null, {
+          status: 200,
+          headers: { "content-length": String(11 * 1024 * 1024) },
+        }),
     );
     vi.stubGlobal("fetch", fetchMock);
     // 显式 2MB 上限（默认已是 20MB，此处保原用例意图）
@@ -133,7 +170,10 @@ describe("downloadAttachment", () => {
   });
 
   it("custom inline limit admits bigger files", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => fileResponse("big")));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => fileResponse("big")),
+    );
     const att = await downloadAttachment(FILE_URL, 5 * 1024 * 1024);
     expect(att?.content.toString()).toBe("big");
   });
@@ -148,7 +188,10 @@ describe("downloadAttachment", () => {
   });
 
   it("streamed body within limit attaches", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => streamResponse(100, 64)));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => streamResponse(100, 64)),
+    );
     const att = await downloadAttachment(FILE_URL);
     expect(att?.content.byteLength).toBe(100);
   });
@@ -162,7 +205,10 @@ describe("downloadAttachment", () => {
       }),
       { status: 200 },
     );
-    vi.stubGlobal("fetch", vi.fn(async () => bad));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => bad),
+    );
     await expect(downloadAttachment(FILE_URL)).resolves.toBeNull();
   });
 
@@ -171,6 +217,24 @@ describe("downloadAttachment", () => {
     vi.stubGlobal("fetch", fetchMock);
     await expect(downloadAttachment(FILE_URL, 0)).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("prefers the persisted fileName over the URL basename (download)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => fileResponse("body")),
+    );
+    const att = await downloadAttachment(FILE_URL, config.ATTACHMENT_INLINE_MAX_BYTES, "季度报表");
+    expect(att?.filename).toBe("季度报表.csv");
+  });
+
+  it("falls back to URL basename when preferred name is empty/null (download)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => fileResponse("body")),
+    );
+    const att = await downloadAttachment(FILE_URL, config.ATTACHMENT_INLINE_MAX_BYTES, null);
+    expect(att?.filename).toBe("report.csv");
   });
 });
 
@@ -254,5 +318,19 @@ describe("resolveAttachment (HEAD content-length gate + href)", () => {
     vi.stubGlobal("fetch", fetchMock);
     await expect(resolveAttachment(FILE_URL, 0)).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("prefers the persisted fileName over the URL basename (href branch too)", async () => {
+    const fetchMock = vi.fn(async () => headResponse({ length: 1024 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const att = await resolveAttachment(FILE_URL, config.ATTACHMENT_INLINE_MAX_BYTES, "数据导出");
+    expect(att).toMatchObject({ href: FILE_URL, filename: "数据导出.csv" });
+  });
+
+  it("falls back to URL basename when preferred name absent (href branch)", async () => {
+    const fetchMock = vi.fn(async () => headResponse({ length: 1024 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const att = await resolveAttachment(FILE_URL);
+    expect((att as { filename?: string }).filename).toBe("report.csv");
   });
 });

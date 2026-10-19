@@ -3,7 +3,13 @@ import os from "node:os";
 import { config } from "../src/lib/config";
 import { prisma } from "../src/lib/db";
 import { logger } from "../src/lib/logger";
-import { outboxDead, outboxFailed, outboxPending, outboxPendingByTenant, workerHeartbeats } from "../src/lib/metrics";
+import {
+  outboxDead,
+  outboxFailed,
+  outboxPending,
+  outboxPendingByTenant,
+  workerHeartbeats,
+} from "../src/lib/metrics";
 import { registerDefaultExecutors } from "../src/modules/execution/register";
 import { runArchiveOnce } from "./archive";
 import { runEmailRelayOnce } from "./relay";
@@ -21,7 +27,8 @@ import { runWebhookRelayOnce } from "./webhook-relay";
  * worker 进程入口（research.md §6 / FR-011）：
  * - 轮询领取到期任务+待领执行 → 有界并发执行；**执行与领取解耦**（单条长任务/流式不拖住调度）。
  * - 邮件/Webhook 中继走独立后台通道，不进领取关键路径。
- * - 执行期按心跳续租（长任务不丢租约）；孤儿执行对账（死 worker 的 running 整定，不清算停机错过的调度）。
+ * - 执行期按心跳续租（长任务不丢租约）；孤儿对账按 hard_deadline_at 超界判死
+ *   （上游：service.ts 开跑门写定期限，构造性零误杀）。
  * - SIGTERM/SIGINT 优雅排空在途任务，超过宽限期强杀（abort 在途执行）。
  * - uncaughtException / unhandledRejection → 记录后非零退出（交进程管理器重启）。
  */
@@ -41,6 +48,7 @@ const runner = createRunner(config.WORKER_MAX_CONCURRENCY, {
 let shuttingDown = false;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let renewTimer: ReturnType<typeof setInterval> | null = null;
+let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
 /** 续租节拍：租约 1/4，上下各钳（2s~10s）。独立于心跳——对账/归档再慢也不耽误续命。 */
 const RENEW_INTERVAL_MS = Math.max(2000, Math.min(10000, LEASE_SECONDS * 250));
 /** 心跳节拍（名单公示/对账用）。 */
@@ -76,8 +84,9 @@ async function heartbeat(): Promise<void> {
         status: "active",
         claimedRunIds: [],
       },
-      // 名单即本 worker 在途执行行（manual 带外调用的存活证据，对账凭名单豁免）；
-      // 跑完即从 runner 集合移除，下轮心跳自动掉出名单，无需清理
+      // 名单即本 worker 在途执行行（看板/排查用途）。对账判死不再依赖它——
+      // 判据收敛到执行行自带的 hard_deadline_at（service.ts 开跑门写定），
+      // 心跳掉拍、公示竞态、manual/scheduled 双轨宽限这类代理证据链已全体退役。
       update: {
         lastHeartbeatAt: new Date(),
         status: "active",
@@ -85,24 +94,6 @@ async function heartbeat(): Promise<void> {
       },
     });
     workerHeartbeats.inc({ worker_id: workerId });
-
-    // 孤儿对账：死 worker 遗留 running → failed（不重跑，防双副作用）；清过期认领
-    // （续租已摘到独立短 timer，对账/归档再慢也不耽误续命）
-    await reconcileOrphanExecutions();
-
-    // retention 归档：超期终态搬进 *_archive；慢通道 24h 一次（多 pod 各跑各的，分片幂等收敛）
-    if (Date.now() - lastArchiveAt > ARCHIVE_INTERVAL_MS) {
-      lastArchiveAt = Date.now();
-      try {
-        const summary = await runArchiveOnce();
-        const total = summary.reduce((acc, s) => acc + s.moved, 0);
-        if (total > 0) {
-          logger.info({ summary }, "archived terminal rows");
-        }
-      } catch (error) {
-        logger.warn({ err: (error as Error).message }, "archive run failed");
-      }
-    }
   } catch (error) {
     logger.warn({ err: (error as Error).message }, "heartbeat failed");
   }
@@ -111,6 +102,39 @@ async function heartbeat(): Promise<void> {
 /** 归档节流：慢通道 24h 一次。 */
 const ARCHIVE_INTERVAL_MS = 24 * 3600 * 1000;
 let lastArchiveAt = 0;
+
+/**
+ * 维护通道（与领取/心跳解耦的独立轮询）：孤儿对账 + retention 归档。
+ * 旧实现把对账/归档塞在 heartbeat() 里串行跑——归档慢或 DB 卡顿时心跳掉拍，
+ * 名单过期即被旁路实例误判；现在心跳只做轻量 upsert，慢工作在这里慢慢还账。
+ */
+let maintenanceInFlight: Promise<void> | null = null;
+async function maintenanceTick(): Promise<void> {
+  if (maintenanceInFlight) {
+    return;
+  }
+  maintenanceInFlight = (async () => {
+    try {
+      await reconcileOrphanExecutions();
+      if (Date.now() - lastArchiveAt > ARCHIVE_INTERVAL_MS) {
+        lastArchiveAt = Date.now();
+        try {
+          const summary = await runArchiveOnce();
+          const total = summary.reduce((acc, s) => acc + s.moved, 0);
+          if (total > 0) {
+            logger.info({ summary }, "archived terminal rows");
+          }
+        } catch (error) {
+          logger.warn({ err: (error as Error).message }, "archive run failed");
+        }
+      }
+    } catch (error) {
+      logger.warn({ err: (error as Error).message }, "maintenance tick failed (will retry)");
+    }
+  })();
+  await maintenanceInFlight;
+  maintenanceInFlight = null;
+}
 
 /** 输出 outbox 待投递水位（中继通道内刷新）：pending=待投+在途，failed=等重试，dead=需手工 redrive。 */
 const knownOutboxTenants = new Set<string>();
@@ -123,9 +147,7 @@ async function refreshOutboxGauge(): Promise<void> {
       prisma.webhookDelivery.groupBy({ by: ["tenantId", "status"], _count: { _all: true } }),
     ]);
     const sum = (groups: Array<{ status: string; _count: { status: number } }>, keys: string[]) =>
-      groups
-        .filter((g) => keys.includes(g.status))
-        .reduce((acc, g) => acc + g._count.status, 0);
+      groups.filter((g) => keys.includes(g.status)).reduce((acc, g) => acc + g._count.status, 0);
     outboxPending.set(
       sum(emailGroups, ["pending", "in_progress"]) + sum(webhookGroups, ["pending", "in_progress"]),
     );
@@ -209,18 +231,32 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
   }
   shuttingDown = true;
   logger.info({ signal }, "worker draining");
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-  }
-  if (renewTimer) {
-    clearInterval(renewTimer);
-  }
+  // 排空期间保持心跳/续租/维护循环：在途任务存活证据（租约+执行行期限）不因关机掐断，
+  // 其他实例的对账不会把"正在优雅排空的活任务"误判成孤儿（若超宽限则走 abort → 真实终态）
+  await prisma.workerLease
+    .update({
+      where: { instanceId: workerId },
+      data: { status: "draining" },
+    })
+    .catch(() => {});
   // 超过宽限仍未排空 → 强杀在途执行（abort 后执行器抛错、快速终态）
   const forceAbort = setTimeout(() => {
     logger.warn("drain grace exceeded; aborting in-flight tasks");
     shutdownController.abort();
   }, config.SHUTDOWN_GRACE_MS);
   await runner.drain(config.SHUTDOWN_GRACE_MS + 2000);
+  clearTimeout(forceAbort);
+  // 排空完成才停循环、断连——先掐证据再排水是旧实现的误杀根因，顺序已锁死
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+  }
+  if (renewTimer) {
+    clearInterval(renewTimer);
+  }
+  if (maintenanceTimer) {
+    clearInterval(maintenanceTimer);
+  }
+  void maintenanceInFlight?.catch(() => {});
   // 排空中继在途轮次：已认领的 outbox 行落终态后再断连，否则变 in_progress 孤儿等 10 分钟回收
   const pendingRelay = currentRelayRound;
   if (pendingRelay) {
@@ -235,13 +271,6 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
       logger.warn("relay drain timed out with round still in flight");
     }
   }
-  clearTimeout(forceAbort);
-  await prisma.workerLease
-    .update({
-      where: { instanceId: workerId },
-      data: { status: "draining" },
-    })
-    .catch(() => {});
   await prisma.$disconnect().catch(() => {});
   logger.info("worker exited cleanly");
   process.exit(0);
@@ -278,18 +307,32 @@ async function main(): Promise<void> {
   if (reclaimed > 0) {
     logger.info({ reclaimed }, "reclaimed expired leases");
   }
-  const reconciled = await reconcileOrphanExecutions();
-  if (reconciled > 0) {
-    logger.info({ reconciled }, "reconciled orphan executions after restart");
+  // 对账每轮 take 200 以内，大积压要循环消化；防 DB 持续失败/脏数据死循环，顶 100 轮（2 万行）
+  let totalReconciled = 0;
+  for (let round = 0; round < 100; round += 1) {
+    const handled = await reconcileOrphanExecutions();
+    if (handled === 0) {
+      break;
+    }
+    totalReconciled += handled;
+  }
+  if (totalReconciled > 0) {
+    logger.info({ reconciled: totalReconciled }, "reconciled orphan executions after restart");
   }
 
   void (heartbeatTimer = setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL_MS));
   void (renewTimer = setInterval(() => void renewLeasesOnce(), RENEW_INTERVAL_MS));
-  // 配比自检：租约相对心跳太短 → 误判孤儿概率上升（牌子过期≠人死了），只告警不断联
-  if (LEASE_SECONDS * 1000 < 4 * HEARTBEAT_INTERVAL_MS) {
+  // 维护通道独立轮询（对账/归档），不进心跳关键路径
+  void (maintenanceTimer = setInterval(
+    () => void maintenanceTick(),
+    config.ORPHAN_RECONCILE_INTERVAL_MS,
+  ));
+  // 配置自检：余量小于 finalize 持久化重试窗 → 对账会比必要更快宣告死亡（理论上仍有
+  // 3×退避窗口兜底），只告警不改行为
+  if (config.EXEC_OVERRUN_MARGIN_MS < 15000) {
     logger.warn(
-      { leaseMs: LEASE_SECONDS * 1000, heartbeatMs: HEARTBEAT_INTERVAL_MS },
-      "worker lease is short relative to heartbeat interval; orphan false positives more likely",
+      { marginMs: config.EXEC_OVERRUN_MARGIN_MS },
+      "EXEC_OVERRUN_MARGIN_MS is small; reconcile may declare death before finalize retry window closes",
     );
   }
   await heartbeat();

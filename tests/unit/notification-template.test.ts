@@ -58,20 +58,38 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
     const out = await renderTaskEmail(summary, {});
     expect(out.subject).toContain("每日对账");
     expect(out.html).toContain("ex-test-001");
+    // 无附件模板时结果有 fileUrl 即默认附件（有 URL 就判贴，不依赖任务参数）
+    expect(out.attachmentUrl).toBe("https://minio.example.com/scheduled-task/xxx/result.xlsx");
+  });
+
+  it("defaults attachment to result fileUrl without any template", async () => {
+    const out = await renderTaskEmail(summary);
+    expect(out.attachmentUrl).toBe("https://minio.example.com/scheduled-task/xxx/result.xlsx");
+  });
+
+  it("keeps attachment null when result has no fileUrl and no template", async () => {
+    const out = await renderTaskEmail({ ...summary, result: undefined });
     expect(out.attachmentUrl).toBeNull();
   });
 
-  it("appends a download link when the body lacks the attachment url", async () => {
+  it("explicit attachment template still wins over result fileUrl", async () => {
+    const out = await renderTaskEmail(summary, {
+      body: "见附件",
+      attachmentUrl: "https://static.example.com/pinned.xlsx",
+    });
+    expect(out.attachmentUrl).toBe("https://static.example.com/pinned.xlsx");
+  });
+
+  it("body stays exactly as the template wrote it (no auto-appended download link)", async () => {
     const out = await renderTaskEmail(summary, {
       subject: " done",
       body: "共 {rowCount} 行",
       attachmentUrl: "{fileUrl}",
     });
-    expect(out.html).toContain("附件下载");
-    expect(out.html).toContain('href="https://minio.example.com/scheduled-task/xxx/result.xlsx"');
-    expect(out.text).toContain(
-      "附件下载：https://minio.example.com/scheduled-task/xxx/result.xlsx",
-    );
+    // 正文缺少 URL 也不再自动补「附件下载」块：模板原文即最终正文
+    expect(out.html).toBe("共 1286 行");
+    expect(out.text).toBe("共 1286 行");
+    expect((out.html.match(/附件下载/g) ?? []).length).toBe(0);
   });
 
   it("renders SQL preview table (first 20 rows), status and Chinese aliases", async () => {
@@ -207,16 +225,9 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
     expect(out.html).toContain(">查看详情</a>");
     // 纯文本版保留裸 URL 与原始换行
     expect(out.text).toContain("任务名称：每日对账\n执行时间：2026-09-18 11:11:00");
-    expect(out.text).toContain("下载链接：https://minio.example.com/scheduled-task/xxx/result.xlsx");
+    expect(out.text).toContain(
+      "下载链接：https://minio.example.com/scheduled-task/xxx/result.xlsx",
+    );
     expect(out.text).toContain("点击查看本次执行详情：http://www.xxx.com/yyy/zzz");
-  });
-
-  it("does not duplicate the link when the body already contains the url", async () => {
-    const out = await renderTaskEmail(summary, {
-      subject: "任务完成 — {rowCount} 行",
-      body: '共 {rowCount} 行<br><a href="{fileUrl}">下载文件</a>',
-      attachmentUrl: "{fileUrl}",
-    });
-    expect(out.html.match(/附件下载/g) ?? []).toHaveLength(0);
   });
 });

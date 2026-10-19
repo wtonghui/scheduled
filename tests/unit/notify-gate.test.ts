@@ -13,6 +13,19 @@ describe("hasNotificationResults", () => {
     expect(hasNotificationResults(WITH_DATA)).toBe(true);
   });
 
+  it("rowCount decides when present: 0 rows means no results", () => {
+    const zero = { status: 200, data: { code: 200, msg: "ok", data: { rowCount: 0 } } };
+    const some = { status: 200, data: { code: 200, msg: "ok", data: { rowCount: 1286 } } };
+    expect(hasNotificationResults(zero)).toBe(false);
+    expect(hasNotificationResults(some)).toBe(true);
+    expect(shouldNotifyForStatus(["succeeded_with_results"], "succeeded", zero)).toBe(false);
+    expect(shouldNotifyForStatus(["succeeded_with_results"], "succeeded", some)).toBe(true);
+  });
+
+  it("falls back to body-nonempty when rowCount is absent", () => {
+    expect(hasNotificationResults(WITH_DATA)).toBe(true);
+  });
+
   it("false for null/empty data and noop results", () => {
     expect(hasNotificationResults(EMPTY_DATA)).toBe(false);
     expect(hasNotificationResults(NOOP_RESULT)).toBe(false);

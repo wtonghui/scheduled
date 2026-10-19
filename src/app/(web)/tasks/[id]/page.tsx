@@ -67,6 +67,7 @@ interface Execution {
   durationMs: number | null;
   trigger: string;
   error: Record<string, unknown> | null;
+  emailStatus: string | null;
 }
 
 const STATUS_TONE: Record<string, "ok" | "info" | "bad" | "warn" | "neutral"> = {
@@ -78,6 +79,15 @@ const STATUS_TONE: Record<string, "ok" | "info" | "bad" | "warn" | "neutral"> = 
   dead: "bad",
   interrupted: "warn",
   skipped: "neutral",
+};
+
+/** 邮件投递状态展示口径（按 runId 关联 email_log；null=该 run 无 outbox 行=未发送）。 */
+const EMAIL_STATUS: Record<string, { label: string; tone: "ok" | "info" | "bad" | "warn" }> = {
+  sent: { label: "已发送", tone: "ok" },
+  in_progress: { label: "发送中", tone: "info" },
+  pending: { label: "待发送", tone: "info" },
+  failed: { label: "重试中", tone: "warn" },
+  dead: { label: "未送达", tone: "bad" },
 };
 
 function overlapLabel(policy: string): string {
@@ -410,6 +420,7 @@ export default function TaskDetailPage() {
                   <th className="px-4 py-2 font-medium">次数</th>
                   <th className="px-4 py-2 font-medium">耗时</th>
                   <th className="px-4 py-2 font-medium">触发</th>
+                  <th className="px-4 py-2 font-medium">邮件</th>
                 </tr>
               </thead>
               <tbody>
@@ -426,6 +437,15 @@ export default function TaskDetailPage() {
                       {ex.durationMs != null ? `${ex.durationMs}ms` : "—"}
                     </td>
                     <td className="px-4 py-2.5">{ex.trigger}</td>
+                    <td className="px-4 py-2.5">
+                      {ex.emailStatus && EMAIL_STATUS[ex.emailStatus] ? (
+                        <Badge tone={EMAIL_STATUS[ex.emailStatus]!.tone}>
+                          {EMAIL_STATUS[ex.emailStatus]!.label}
+                        </Badge>
+                      ) : (
+                        <span className="text-xs text-text-faint">未发送</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

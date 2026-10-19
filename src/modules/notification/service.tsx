@@ -1,3 +1,4 @@
+import { resolveAttachmentName } from "@/lib/attachment";
 import { config } from "@/lib/config";
 import { toBeijingIso } from "@/lib/datetime";
 import { prisma } from "@/lib/db";
@@ -56,7 +57,58 @@ export interface RunSummary {
 }
 
 /**
- * 终态通知意图快照：终态时刻冻结“这次该不该发 + 用什么发的”，与任务现状解耦。
+ * claim 时刻冻结的通知配置（不含结果/下次触发等动态值）。
+ * 执行行领取时写入 notify_snapshot，worker 失联后的对账用它组通知，
+ * 不再读任务当前行——防止"编辑任务后旧 run 按新配置补发邮件"（旧 run 开始时的
+ * notifyOn 可能根本不发邮件，模板也是开始时那套）。
+ */
+export interface NotifyConfigSnapshot {
+  tenantId: string;
+  taskName: string;
+  recipients: string[];
+  notifyOn: string[];
+  webhookUrl: string | null;
+  systemUserId: string | null;
+  emailSubjectTemplate: string | null;
+  emailBodyTemplate: string | null;
+  emailSubjectTemplateFailed: string | null;
+  emailBodyTemplateFailed: string | null;
+  emailAttachmentUrlTemplate: string | null;
+}
+
+interface NotifyConfigSource {
+  tenantId: string;
+  taskName: string;
+  recipients: string[];
+  notifyOn: string[];
+  webhookUrl: string | null;
+  systemUserId?: string | null;
+  emailSubjectTemplate?: string | null;
+  emailBodyTemplate?: string | null;
+  emailSubjectTemplateFailed?: string | null;
+  emailBodyTemplateFailed?: string | null;
+  emailAttachmentUrlTemplate?: string | null;
+}
+
+/** 从任意"带通知配置的来源"（终态上下文 / 领取时的任务行）组装配置快照。 */
+export function buildNotifyConfigSnapshot(src: NotifyConfigSource): NotifyConfigSnapshot {
+  return {
+    tenantId: src.tenantId,
+    taskName: src.taskName,
+    recipients: src.recipients,
+    notifyOn: src.notifyOn,
+    webhookUrl: src.webhookUrl,
+    systemUserId: src.systemUserId ?? null,
+    emailSubjectTemplate: src.emailSubjectTemplate ?? null,
+    emailBodyTemplate: src.emailBodyTemplate ?? null,
+    emailSubjectTemplateFailed: src.emailSubjectTemplateFailed ?? null,
+    emailBodyTemplateFailed: src.emailBodyTemplateFailed ?? null,
+    emailAttachmentUrlTemplate: src.emailAttachmentUrlTemplate ?? null,
+  };
+}
+
+/**
+ * 终态时刻判定期望（与 prepareNotificationOutbox 门控同口径，渲染成败不影响期望）。
  * 期望列当审计（事后改配置不影响旧 run 的记录）；渲染失败走降级兜底，无自动补单。
  * 不含密钥明文（webhook V3 固定密钥，中继时读 env）。
  */
@@ -95,17 +147,7 @@ export function notificationExpectation(
 /** 从终态上下文组装快照（含结果与下次触发，Date 转 ISO）。 */
 export function buildNotifySnapshot(ctx: NotifyContext, summary: RunSummary): NotifySnapshot {
   return {
-    tenantId: ctx.tenantId,
-    taskName: ctx.taskName,
-    recipients: ctx.recipients,
-    notifyOn: ctx.notifyOn,
-    webhookUrl: ctx.webhookUrl,
-    systemUserId: ctx.systemUserId ?? null,
-    emailSubjectTemplate: ctx.emailSubjectTemplate ?? null,
-    emailBodyTemplate: ctx.emailBodyTemplate ?? null,
-    emailSubjectTemplateFailed: ctx.emailSubjectTemplateFailed ?? null,
-    emailBodyTemplateFailed: ctx.emailBodyTemplateFailed ?? null,
-    emailAttachmentUrlTemplate: ctx.emailAttachmentUrlTemplate ?? null,
+    ...buildNotifyConfigSnapshot(ctx),
     nextRunAt: ctx.nextRunAt ? ctx.nextRunAt.toISOString() : null,
     disabledReason: ctx.disabledReason ?? null,
     ...(summary.result !== undefined ? { result: summary.result } : {}),
@@ -118,15 +160,27 @@ function emailSubject(taskName: string, status: string): string {
 }
 
 /**
- * "有结果"判定：执行器返回了业务数据（HTTP 响应体非空）。
- * noop 的 {kind} 无 data → false；HTTP 2xx 空 body → data 为 ""（空串非 null，算有结果）。
- * 注意：与邮件模板上下文无关，门控只看"有没有业务数据"。
+ * "有结果"判定：执行器返回的内层业务数据以 rowCount 为准（0 行=无结果，不发）。
+ * 包体结构 { data: { code, msg, data: { rowCount, ... } } }，只看最内层 rowCount；
+ * 无 rowCount 字段的包体（普通 HTTP/流式/文本）沿用老口径：包体非空即有结果。
+ * noop 的 {kind} 无 data → false。
  */
 export function hasNotificationResults(result: unknown): boolean {
   if (!result || typeof result !== "object") {
     return false;
   }
-  return (result as Record<string, unknown>).data != null;
+  const body = (result as Record<string, unknown>).data;
+  if (body == null) {
+    return false;
+  }
+  if (typeof body === "object" && !Array.isArray(body)) {
+    const inner = (body as Record<string, unknown>).data;
+    if (inner && typeof inner === "object" && !Array.isArray(inner) && "rowCount" in inner) {
+      const n = Number((inner as Record<string, unknown>).rowCount);
+      return Number.isFinite(n) && n !== 0;
+    }
+  }
+  return true;
 }
 
 /**
@@ -214,18 +268,14 @@ function buildPreviewTableHtml(
   if (!fields || !rows) {
     return null;
   }
-  const head = fields
-    .map((f) => `<th>${escapeHtml(String(f))}</th>`)
-    .join("");
+  const head = fields.map((f) => `<th>${escapeHtml(String(f))}</th>`).join("");
   const body = rows
     .slice(0, maxRows)
     .map((row) => {
       const cells = fields
         .map((f) => {
           const v =
-            row && typeof row === "object"
-              ? (row as Record<string, unknown>)[String(f)]
-              : null;
+            row && typeof row === "object" ? (row as Record<string, unknown>)[String(f)] : null;
           return `<td>${escapeHtml(v == null ? "" : String(v))}</td>`;
         })
         .join("");
@@ -262,9 +312,7 @@ function buildTemplateContext(summary: RunSummary): Record<string, unknown> {
       ? (envelope as Record<string, unknown>).msg
       : undefined;
   const failureReason =
-    (!ok && typeof envelopeMsg === "string" && envelopeMsg.trim()
-      ? envelopeMsg
-      : null) ??
+    (!ok && typeof envelopeMsg === "string" && envelopeMsg.trim() ? envelopeMsg : null) ??
     (typeof data.failureReason === "string" && data.failureReason.trim()
       ? data.failureReason
       : null) ??
@@ -277,8 +325,7 @@ function buildTemplateContext(summary: RunSummary): Record<string, unknown> {
     data.previewContent,
     MAIL_PREVIEW_MAX_ROWS,
   );
-  const previewTotal =
-    typeof data.previewRowCount === "number" ? data.previewRowCount : null;
+  const previewTotal = typeof data.previewRowCount === "number" ? data.previewRowCount : null;
   const previewRowsMail =
     previewTotal != null ? Math.min(previewTotal, MAIL_PREVIEW_MAX_ROWS) : null;
   const rowTotal = typeof data.rowCount === "number" ? data.rowCount : null;
@@ -307,6 +354,7 @@ function buildTemplateContext(summary: RunSummary): Record<string, unknown> {
     failureReason,
     rowCount: data.rowCount ?? null,
     fileType: data.fileType ?? null,
+    fileName: typeof data.fileName === "string" && data.fileName ? data.fileName : null,
     fileUrl: data.fileUrl ?? null,
     viewUrl: data.viewUrl ?? null,
     previewTableHtml,
@@ -398,6 +446,8 @@ export interface RenderedEmail {
   text: string;
   subject: string;
   attachmentUrl: string | null;
+  /** 附件展示名（fileName 优先、URL 兜底；渲染时点解出落库）。无附件为 null。 */
+  attachmentFilename: string | null;
 }
 
 export async function renderTaskEmail(
@@ -417,7 +467,9 @@ export async function renderTaskEmail(
   const failed = summary.status !== "succeeded";
 
   // 标题/正文：失败优先用失败专用模板（null=回退成功模板，无模板用默认）
-  const subjectTemplate = failed ? (templates?.subjectFailed ?? templates?.subject) : templates?.subject;
+  const subjectTemplate = failed
+    ? (templates?.subjectFailed ?? templates?.subject)
+    : templates?.subject;
   const subject = subjectTemplate
     ? renderTemplate(subjectTemplate, ctx, logTag)
     : emailSubject(summary.taskName, summary.status);
@@ -445,28 +497,34 @@ export async function renderTaskEmail(
     text = await render(email, { plainText: true });
   }
 
-  // 附件 URL：有模板才渲染，无模板 null
-  const attachmentUrl = templates?.attachmentUrl
+  // 附件 URL：显式模板优先；无模板时结果有 fileUrl 即默认附件
+  // （产品语义：有结果文件即按大小门判定贴/链，不依赖任务参数是否配置）
+  const renderedAttachmentUrl = templates?.attachmentUrl
     ? renderTemplate(templates.attachmentUrl, ctx, logTag)
     : null;
+  const fallbackFileUrl = typeof ctx.fileUrl === "string" && ctx.fileUrl ? ctx.fileUrl : null;
+  const attachmentUrl = renderedAttachmentUrl || fallbackFileUrl;
+  // 附件展示名：上游 fileName 优先（业务语义名，缺后缀从 URL 补齐 → "季度报表.csv"），
+  // fileName 缺失再从 URL 取最后一段。渲染时点解出并落库（attachment_filename），
+  // 中继不重复解名，配置/结果改动不影响旧 run。
+  const attachmentFilename =
+    attachmentUrl != null && attachmentUrl !== ""
+      ? resolveAttachmentName(ctx.fileName, attachmentUrl)
+      : null;
 
-  // 有附件且正文没带 URL 时追一个按钮式下载块：网关吞附件后用户仍有入口；
-  // 全内联样式（邮件客户端兼容），模板自带链接的不重复。默认模板（无 attachmentUrl）不受影响。
-  if (attachmentUrl && !html.includes(attachmentUrl)) {
-    html +=
-      `<div style="margin:24px 0 8px;">附件下载：</div>` +
-      `<div style="margin:0 0 8px;"><a href="${escapeHtmlAttr(attachmentUrl)}" ` +
-      `style="display:inline-block;background-color:#2563eb;color:#ffffff;` +
-      `text-decoration:none;padding:10px 24px;border-radius:6px;font-size:14px;">下载附件</a></div>`;
-    text = `${text}\n\n附件下载：${attachmentUrl}`;
-  }
-
-  return { html, text, subject, attachmentUrl: attachmentUrl || null };
+  return { html, text, subject, attachmentUrl: attachmentUrl || null, attachmentFilename };
 }
 
 /** 事务外预渲染结果：CPU 活（React Email render），不在 DB 事务内持有连接。 */
 export interface PreparedOutbox {
-  email?: { toAddress: string; subject: string; html: string; text: string; attachmentUrl: string | null };
+  email?: {
+    toAddress: string;
+    subject: string;
+    html: string;
+    text: string;
+    attachmentUrl: string | null;
+    attachmentFilename?: string | null;
+  };
   webhook?: { url: string; payload: Prisma.InputJsonValue };
 }
 
@@ -487,32 +545,40 @@ export async function prepareNotificationOutbox(
   if (shouldEmail) {
     // 自定义模板坏了降级不断联：回退默认模板，保证至少能收到一封基础邮件
     try {
-      const { html, text, subject, attachmentUrl } = await renderTaskEmail(summary, {
-        subject: ctx.emailSubjectTemplate,
-        body: ctx.emailBodyTemplate,
-        subjectFailed: ctx.emailSubjectTemplateFailed,
-        bodyFailed: ctx.emailBodyTemplateFailed,
-        attachmentUrl: ctx.emailAttachmentUrlTemplate,
-      });
+      const { html, text, subject, attachmentUrl, attachmentFilename } = await renderTaskEmail(
+        summary,
+        {
+          subject: ctx.emailSubjectTemplate,
+          body: ctx.emailBodyTemplate,
+          subjectFailed: ctx.emailSubjectTemplateFailed,
+          bodyFailed: ctx.emailBodyTemplateFailed,
+          attachmentUrl: ctx.emailAttachmentUrlTemplate,
+        },
+      );
       out.email = {
         toAddress: JSON.stringify(ctx.recipients),
         subject,
         html,
         text,
         attachmentUrl,
+        attachmentFilename,
       };
     } catch (error) {
       logger.error(
         { err: (error as Error).message, runId: summary.executionId },
         "custom email template failed, falling back to default",
       );
-      const { html, text, subject, attachmentUrl } = await renderTaskEmail(summary, {});
+      const { html, text, subject, attachmentUrl, attachmentFilename } = await renderTaskEmail(
+        summary,
+        {},
+      );
       out.email = {
         toAddress: JSON.stringify(ctx.recipients),
         subject,
         html,
         text,
         attachmentUrl,
+        attachmentFilename,
       };
     }
   }
@@ -558,6 +624,7 @@ export async function writePreparedOutbox(
         html: prepared.email.html,
         text: prepared.email.text,
         attachmentUrl: prepared.email.attachmentUrl,
+        attachmentFilename: prepared.email.attachmentFilename ?? null,
         status: "pending",
         maxAttempts: 5,
         ...(ctx.systemUserId ? { systemUserId: ctx.systemUserId } : {}),
@@ -614,4 +681,3 @@ export async function enqueueNotificationsFromRun(
     throw error;
   }
 }
-

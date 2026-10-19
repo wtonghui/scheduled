@@ -1,33 +1,29 @@
-import { prisma } from "../src/lib/db";
-import { config } from "../src/lib/config";
-import { getMailService, type MailAttachment } from "../src/mail/port";
-import { classifyError, jitteredDelayMs } from "../src/lib/retry";
-import { emailSentTotal, emailFailedTotal } from "../src/lib/metrics";
-import { logger } from "../src/lib/logger";
-import { checkUrlForSsrf, MAX_REDIRECTS } from "../src/lib/ssrf";
+import { mergeFilenameExtension, sanitizeAttachmentFilename } from "../src/lib/attachment";
 import { createPool } from "../src/lib/concurrency";
+import { config } from "../src/lib/config";
+import { prisma } from "../src/lib/db";
 import { perTenantShare, pickStart, rotatedOrder } from "../src/lib/fairness";
+import { logger } from "../src/lib/logger";
+import { emailFailedTotal, emailSentTotal } from "../src/lib/metrics";
+import { classifyError, jitteredDelayMs } from "../src/lib/retry";
+import { MAX_REDIRECTS, checkUrlForSsrf } from "../src/lib/ssrf";
+import { type MailAttachment, getMailService } from "../src/mail/port";
 
 /** 附件下载总超时（30s）：多跳转共用一把 abort，多跳不重置、不按跳叠加。 */
 const ATTACHMENT_FETCH_TIMEOUT_MS = 30_000;
 
+// 兼容旧名（tests/其他调用方）：清洗实现已在 src/lib/attachment.ts（渲染/中继同源）
+export { sanitizeAttachmentFilename };
+
 /**
- * 文件名清洗：去 query、解转义、只留最后一段、去控制字符与前导点、截断 128。
- * 拿不到合法名时回退 "attachment"（附件缺名不断联）。
+ * 附件展示名：落库的 attachment_filename（上游 fileName 优先，缺扩展名已补）> URL 最后一段（兜底）。
+ * 中继侧兜底再补一次扩展名（旧存量行/渲染期 URL 变化时也保证不缺后缀）。缺名交给清洗兜底。
  */
-export function sanitizeAttachmentFilename(raw: string): string {
-  let name = raw.split("?")[0] ?? "";
-  try {
-    name = decodeURIComponent(name);
-  } catch {
-    // 非法转义保留原文继续清洗
+function attachmentDisplayName(preferred: string | null | undefined, url: string): string {
+  if (preferred && preferred.trim() !== "") {
+    return mergeFilenameExtension(preferred, url);
   }
-  name = name.split("/").pop()?.split("\\").pop() ?? "";
-  name = name.replace(/[\0-\x1f\x7f]/g, "").replace(/^\.+/, "").trim();
-  if (name.length > 128) {
-    name = name.slice(0, 128);
-  }
-  return name || "attachment";
+  return sanitizeAttachmentFilename(url);
 }
 
 /**
@@ -40,6 +36,8 @@ export function sanitizeAttachmentFilename(raw: string): string {
 export async function downloadAttachment(
   url: string,
   inlineMaxBytes = config.ATTACHMENT_INLINE_MAX_BYTES,
+  /** 落库的 attachmentFileName（上游 fileName 解出）；null=回 URL 兜底。 */
+  preferredFilename: string | null = null,
 ): Promise<MailAttachment | null> {
   if (inlineMaxBytes <= 0) {
     return null; // 纯链接模式：不下载，正文里的 <a href> 即入口
@@ -64,7 +62,7 @@ export async function downloadAttachment(
       const location = res.headers.get("location");
       if (res.status < 300 || res.status >= 400 || !location) {
         try {
-          return await toAttachment(res, url, inlineMaxBytes);
+          return await toAttachment(res, url, inlineMaxBytes, preferredFilename);
         } catch (error) {
           // 流式读超限/abort 等一律吞错回 null（邮件照发走链接），不进中继失败计数
           logger.warn(
@@ -105,6 +103,7 @@ async function toAttachment(
   res: Response,
   url: string,
   inlineMaxBytes: number,
+  preferredFilename: string | null = null,
 ): Promise<MailAttachment | null> {
   if (!res.ok) {
     logger.warn({ url, status: res.status }, "attachment download failed");
@@ -138,7 +137,7 @@ async function toAttachment(
   }
   const buf = Buffer.concat(chunks);
   const contentType = res.headers.get("content-type") ?? undefined;
-  return { filename: sanitizeAttachmentFilename(url), content: buf, contentType };
+  return { filename: attachmentDisplayName(preferredFilename, url), content: buf, contentType };
 }
 
 /** HEAD 只要头、不要体：fileUrl 的 content-length 门（比信上游 fileSize 靠谱）。 */
@@ -220,6 +219,8 @@ async function headAttachmentMeta(startUrl: string): Promise<HeadAttachmentMeta 
 export async function resolveAttachment(
   url: string,
   inlineMaxBytes = config.ATTACHMENT_INLINE_MAX_BYTES,
+  /** 落库的 attachmentFileName（上游 fileName 解出）；null=回 URL 兜底。 */
+  preferredFilename: string | null = null,
 ): Promise<MailAttachment | null> {
   if (inlineMaxBytes <= 0) {
     return null; // 纯链接模式
@@ -240,13 +241,13 @@ export async function resolveAttachment(
       return null;
     }
     return {
-      filename: sanitizeAttachmentFilename(meta.url),
+      filename: attachmentDisplayName(preferredFilename, meta.url),
       href: meta.url,
       ...(meta.contentType ? { contentType: meta.contentType } : {}),
     };
   }
   // 无长度/HEAD 被拒：回退 GET 流式（老 downloadAttachment，同 SSRF + 计数上限）
-  return downloadAttachment(url, inlineMaxBytes);
+  return downloadAttachment(url, inlineMaxBytes, preferredFilename);
 }
 
 /**
@@ -374,91 +375,99 @@ export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promis
         if (claimed.count === 0) {
           return;
         }
-    if (row.status === "in_progress") {
-      logger.warn({ run_id: row.runId }, "reclaimed stale in_progress email, redelivering");
-    }
+        if (row.status === "in_progress") {
+          logger.warn({ run_id: row.runId }, "reclaimed stale in_progress email, redelivering");
+        }
 
-    // 失败时的 provider 回执（透传进 lastError 旁的 providerResponse 列，便于排障）
-    let failedProviderResponse: string | undefined;
-    try {
-      const to = JSON.parse(row.toAddress) as string[];
-      // 附件解析（有 attachment_url 才解析；失败/null 不阻塞邮件投递）
-      // href 优先：HEAD 门过后 nodemailer 发送时流式拉，不经 worker 内存
-      let attachments: MailAttachment[] | undefined;
-      if (row.attachmentUrl) {
-        const att = await resolveAttachment(row.attachmentUrl);
-        if (att) {
-          attachments = [att];
+        // 失败时的 provider 回执（透传进 lastError 旁的 providerResponse 列，便于排障）
+        let failedProviderResponse: string | undefined;
+        try {
+          const to = JSON.parse(row.toAddress) as string[];
+          // 附件解析（有 attachment_url 才解析；失败/null 不阻塞邮件投递）
+          // href 优先：HEAD 门过后 nodemailer 发送时流式拉，不经 worker 内存
+          let attachments: MailAttachment[] | undefined;
+          if (row.attachmentUrl) {
+            // 展示名优先落库的 attachment_filename（上游 fileName 解出）；null 回 URL 段
+            const att = await resolveAttachment(
+              row.attachmentUrl,
+              undefined,
+              row.attachmentFilename,
+            );
+            if (att) {
+              attachments = [att];
+            }
+          }
+          const baseMail = {
+            to,
+            subject: row.subject,
+            html: row.html ?? "",
+            text: row.text ?? "",
+            externalRef: row.runId,
+          };
+          let result = await getMailService().send({
+            ...baseMail,
+            ...(attachments ? { attachments } : {}),
+          });
+          if (result.status !== "sent" && attachments && isAttachmentFetchError(result.error)) {
+            // href 发送时拉取失败（文件被换/过期/自签）：去附件重发一次，保正文链接照到
+            logger.warn(
+              { run_id: row.runId },
+              "attachment href fetch failed, resending without it",
+            );
+            result = await getMailService().send({ ...baseMail });
+          }
+          if (result.status !== "sent") {
+            // 抛原始 error（P0-1 透传）：classifyError 据 code/responseCode 判重试还是死信；
+            // 无透传时回退通用错误（= permanent，进 dead，老行为）。
+            failedProviderResponse = result.providerResponse;
+            throw (result.error ?? new Error("mail provider reported failure")) as Error;
+          }
+          await prisma.emailLog.update({
+            where: { id: row.id },
+            data: {
+              status: "sent",
+              sentAt: new Date(),
+              messageId: result.messageId,
+              providerResponse: result.providerResponse,
+              attempts: { increment: 1 },
+            },
+          });
+          delivered += 1;
+          emailSentTotal.inc();
+        } catch (error) {
+          const attempts = row.attempts + 1;
+          const base = {
+            attempts,
+            lastError: (error as Error).message,
+            ...(failedProviderResponse ? { providerResponse: failedProviderResponse } : {}),
+          };
+          emailFailedTotal.inc();
+          if (attempts >= row.maxAttempts) {
+            await prisma.emailLog.update({
+              where: { id: row.id },
+              data: { ...base, status: "dead" },
+            });
+            logger.error({ run_id: row.runId, attempts }, "email dead-lettered");
+          } else {
+            const retryable = classifyError(error) === "retryable";
+            if (retryable) {
+              logger.warn(
+                { run_id: row.runId, attempts, err: (error as Error).message },
+                "email delivery failed, will retry",
+              );
+            }
+            await prisma.emailLog.update({
+              where: { id: row.id },
+              data: {
+                ...base,
+                status: retryable ? "failed" : "dead",
+                nextRetryAt: retryable
+                  ? new Date(Date.now() + jitteredDelayMs(2000, 2, 60000, attempts - 1))
+                  : null,
+              },
+            });
+          }
         }
-      }
-      const baseMail = {
-        to,
-        subject: row.subject,
-        html: row.html ?? "",
-        text: row.text ?? "",
-        externalRef: row.runId,
-      };
-      let result = await getMailService().send({
-        ...baseMail,
-        ...(attachments ? { attachments } : {}),
-      });
-      if (result.status !== "sent" && attachments && isAttachmentFetchError(result.error)) {
-        // href 发送时拉取失败（文件被换/过期/自签）：去附件重发一次，保正文链接照到
-        logger.warn({ run_id: row.runId }, "attachment href fetch failed, resending without it");
-        result = await getMailService().send({ ...baseMail });
-      }
-      if (result.status !== "sent") {
-        // 抛原始 error（P0-1 透传）：classifyError 据 code/responseCode 判重试还是死信；
-        // 无透传时回退通用错误（= permanent，进 dead，老行为）。
-        failedProviderResponse = result.providerResponse;
-        throw (result.error ?? new Error("mail provider reported failure")) as Error;
-      }
-      await prisma.emailLog.update({
-        where: { id: row.id },
-        data: {
-          status: "sent",
-          sentAt: new Date(),
-          messageId: result.messageId,
-          providerResponse: result.providerResponse,
-          attempts: { increment: 1 },
-        },
-      });
-      delivered += 1;
-      emailSentTotal.inc();
-    } catch (error) {
-      const attempts = row.attempts + 1;
-      const base = {
-        attempts,
-        lastError: (error as Error).message,
-        ...(failedProviderResponse ? { providerResponse: failedProviderResponse } : {}),
-      };
-      emailFailedTotal.inc();
-      if (attempts >= row.maxAttempts) {
-        await prisma.emailLog.update({
-          where: { id: row.id },
-          data: { ...base, status: "dead" },
-        });
-        logger.error({ run_id: row.runId, attempts }, "email dead-lettered");
-      } else {
-        const retryable = classifyError(error) === "retryable";
-        if (retryable) {
-          logger.warn(
-            { run_id: row.runId, attempts, err: (error as Error).message },
-            "email delivery failed, will retry",
-          );
-        }
-        await prisma.emailLog.update({
-          where: { id: row.id },
-          data: {
-            ...base,
-            status: retryable ? "failed" : "dead",
-            nextRetryAt: retryable
-              ? new Date(Date.now() + jitteredDelayMs(2000, 2, 60000, attempts - 1))
-              : null,
-          },
-        });
-      }
-    }
       }),
     ),
   );

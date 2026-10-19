@@ -56,7 +56,7 @@ async function loadTaskDef(taskId: string) {
   };
 }
 
-describe("finalize loses to reconcile (P0-3)", () => {
+describe("reconcile never interrupts a live run (P0-3 replaced by bounds)", () => {
   let tenantId: string;
   let ownerTokenId: string;
 
@@ -73,9 +73,9 @@ describe("finalize loses to reconcile (P0-3)", () => {
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
   });
 
-  it("reconciled failure stands: late success finalize writes nothing", async () => {
+  it("reconcile mid-flight is a no-op: live HTTP run finalizes succeeded with notification", async () => {
     const task = await taskService.create(tenantId, ownerTokenId, {
-      name: "race-loser",
+      name: "race-winner",
       cron: "*/5 * * * *",
       taskType: "http",
       payload: { url: `${baseUrl}/slow-ok`, method: "GET" },
@@ -99,22 +99,21 @@ describe("finalize loses to reconcile (P0-3)", () => {
     }
     expect(execId).toBeTruthy();
 
-    // 对账抢先：任务无租约 → 整定 failed + 失败通知
+    // 旧实现这里会把活任务误杀（牌子过期即判死）——新判据下该行带 hard_deadline_at（未来），
+    // 对账必须放过它，真实终态（成功+通知）由执行路径自己写
     await reconcileOrphanExecutions();
     expect((await prisma.taskExecution.findUnique({ where: { id: execId! } }))?.status).toBe(
-      "failed",
+      "running",
     );
 
-    // HTTP 成功返回，终态到达但认输
+    // HTTP 成功返回，真实终态获胜
     const outcome = await runPromise;
-    expect(outcome.status).toBe("failed");
-    expect((await prisma.taskExecution.findUnique({ where: { id: execId! } }))?.status).toBe(
-      "failed",
-    );
+    expect(outcome.status).toBe("succeeded");
+    const row = await prisma.taskExecution.findUnique({ where: { id: execId! } });
+    expect(row?.status).toBe("succeeded");
 
-    // 只有对账写的那封失败邮件，没有成功邮件
+    // 真实终态路径正常发通知（成功邮件按 notifyOn）
     const emails = await prisma.emailLog.findMany({ where: { runId: execId! } });
-    expect(emails).toHaveLength(1);
-    expect(emails[0]!.subject).toContain("执行失败");
+    expect(emails.length).toBeGreaterThan(0);
   }, 15000);
 });

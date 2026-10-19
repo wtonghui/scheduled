@@ -61,7 +61,10 @@ async function moveBatch(opts: {
     ...values,
   )) as Array<{ n: bigint | number }>;
   if (Number(verified[0]?.n ?? 0) !== values.length) {
-    logger.error({ table: opts.live, want: values.length }, "archive verify failed, keeping live rows");
+    logger.error(
+      { table: opts.live, want: values.length },
+      "archive verify failed, keeping live rows",
+    );
     return -1;
   }
   const deleted = (await prisma.$executeRawUnsafe(
@@ -92,6 +95,7 @@ const EMAIL_COLS = [
   "updated_at",
   "system_user_id",
   "attachment_url",
+  "attachment_filename",
 ].join(", ");
 
 const EXECUTION_COLS = [
@@ -133,7 +137,8 @@ const WEBHOOK_COLS = [
   "updated_at",
 ].join(", ");
 
-const TERMINAL_EXECUTION = "status IN ('succeeded', 'failed', 'timeout', 'dead', 'skipped', 'interrupted')";
+const TERMINAL_EXECUTION =
+  "status IN ('succeeded', 'failed', 'timeout', 'dead', 'skipped', 'interrupted')";
 
 export async function runArchiveOnce(now = new Date()): Promise<ArchiveSummary[]> {
   const cutoff = new Date(now.getTime() - config.RETENTION_DAYS * 86400 * 1000);
@@ -165,7 +170,8 @@ export async function runArchiveOnce(now = new Date()): Promise<ArchiveSummary[]
           selectCols: `${WEBHOOK_COLS.split(", ")
             .map((c) => `webhook_delivery.${c.trim()}`)
             .join(", ")}, task_execution.task_id`,
-          fromJoin: "webhook_delivery JOIN task_execution ON task_execution.id = webhook_delivery.run_id",
+          fromJoin:
+            "webhook_delivery JOIN task_execution ON task_execution.id = webhook_delivery.run_id",
           statusPredicate: "webhook_delivery.status = 'sent'",
           createdAtCol: "webhook_delivery.created_at",
           cutoff,

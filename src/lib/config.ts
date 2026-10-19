@@ -51,6 +51,12 @@ const EnvSchema = z.object({
   WORKER_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(50),
   SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).default(10000),
 
+  // 对账硬期限余量：执行行 hard_deadline_at = 开跑 + maxExecutionLifetimeMs + 本余量。
+  // 覆盖 claim SQL 耗时 / finalize 持久化重试窗（3×5s 级）/ 时钟余量；钳下限防误配过小误杀。
+  EXEC_OVERRUN_MARGIN_MS: z.coerce.number().int().min(5000).default(60000),
+  // 孤儿对账独立轮询周期（已从 heartbeat 串行路径拆出，慢对账不再拖垮心跳公示）。
+  ORPHAN_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(5000).default(30000),
+
   // 通知中继（outbox）：并发/批量/超时/认领回收阈值，生产按水位调参无需重新部署
   // 邮件与 webhook 分离池：SMTP 慢不拖 webhook，反之亦然
   RELAY_EMAIL_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(5),

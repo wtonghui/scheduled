@@ -1,3 +1,4 @@
+import { config } from "@/lib/config";
 import { withTimeout } from "@/lib/concurrency";
 import { prisma } from "@/lib/db";
 import { toBeijingIso } from "@/lib/datetime";
@@ -10,7 +11,7 @@ import {
   taskInFlight,
   taskRunsTotal,
 } from "@/lib/metrics";
-import { classifyError, computeRetryDelayMs } from "@/lib/retry";
+import { classifyError, computeRetryDelayMs, maxExecutionLifetimeMs } from "@/lib/retry";
 import {
   type NotifyContext,
   type PreparedOutbox,
@@ -21,7 +22,7 @@ import {
   writePreparedOutbox,
 } from "@/modules/notification/service";
 import { buildWebhookPayload } from "@/modules/webhook/service";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { type TaskExecutorInput, getExecutor } from "./registry";
 
 /**
@@ -176,6 +177,45 @@ function escapeDegradedHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** webhook 兜底载荷（渲染/降级共用；时间格式化极端失败时裸字符串保 JSON 化）。 */
+function degradedWebhook(
+  notifyCtx: NotifyContext,
+  summary: RunSummary,
+  fields: FinalizeFields,
+  errorMessage: string | null,
+): PreparedOutbox["webhook"] {
+  if (!notifyCtx.webhookUrl) {
+    return undefined;
+  }
+  let payload: Prisma.InputJsonValue;
+  try {
+    payload = buildWebhookPayload({
+      runId: summary.executionId,
+      taskId: summary.taskId,
+      taskName: summary.taskName,
+      status: summary.status,
+      scheduledAt: toBeijingIso(summary.scheduledAt),
+      startedAt: summary.startedAt ? toBeijingIso(summary.startedAt) : null,
+      finishedAt: toBeijingIso(fields.finishedAt),
+      durationMs: fields.durationMs,
+      nextRunAt: notifyCtx.nextRunAt ? toBeijingIso(notifyCtx.nextRunAt) : null,
+      disabledReason: notifyCtx.disabledReason ?? null,
+      ...(errorMessage ? { error: { message: errorMessage } } : {}),
+    }) as Prisma.InputJsonValue;
+  } catch {
+    // 时间格式化极端失败时的最后底线：裸字符串载荷，总能 JSON 化
+    payload = {
+      runId: String(summary.executionId),
+      taskId: String(summary.taskId),
+      taskName: String(summary.taskName),
+      status: String(summary.status),
+      degraded: true,
+      ...(errorMessage ? { error: { message: String(errorMessage) } } : {}),
+    } as Prisma.InputJsonValue;
+  }
+  return { url: notifyCtx.webhookUrl, payload };
+}
+
 /**
  * 降级通知（永不抛）：正常渲染链（React Email / 模板引擎）抛到外层时用它兜底，
  * 只做纯字符串拼接，保证“该发就有行”——“终态无 outbox”在代码上不可能发生。
@@ -191,58 +231,54 @@ export function buildDegradedOutbox(
 ): PreparedOutbox {
   const out: PreparedOutbox = {};
   if (emailExpected) {
-    const ok = fields.status === "succeeded";
-    const subject = `${ok ? "✅" : "❌"} [${String(summary.taskName)}] 执行${ok ? "成功" : "失败"}（降级通知）`;
-    const lines = [
-      `Task: ${String(summary.taskId)} (${String(notifyCtx.taskName)})`,
-      `Run: ${String(summary.executionId)}`,
-      `Status: ${String(fields.status)}`,
-      `Scheduled: ${summary.scheduledAt.toISOString()}`,
-      `Finished: ${fields.finishedAt.toISOString()}`,
-      `Duration: ${String(fields.durationMs)}ms`,
-      ...(errorMessage ? [`Error: ${errorMessage}`] : []),
-      "说明：完整模板渲染失败，此为降级通知，详情请查执行记录。",
-    ];
-    const text = lines.join("\n");
-    const html = `<div>${lines.map((l) => escapeDegradedHtml(l)).join("<br>")}</div>`;
-    out.email = {
-      toAddress: JSON.stringify(notifyCtx.recipients),
-      subject,
-      html,
-      text,
-      attachmentUrl: null,
-    };
+    out.email = degradedEmail(notifyCtx, summary, fields, errorMessage, {
+      subjectSuffix: "失败（降级通知）",
+      icon: "❌",
+      footer: "说明：完整模板渲染失败，此为降级通知，详情请查执行记录。",
+    });
   }
-  if (webhookExpected && notifyCtx.webhookUrl) {
-    let payload: Prisma.InputJsonValue;
-    try {
-      payload = buildWebhookPayload({
-        runId: summary.executionId,
-        taskId: summary.taskId,
-        taskName: summary.taskName,
-        status: summary.status,
-        scheduledAt: toBeijingIso(summary.scheduledAt),
-        startedAt: summary.startedAt ? toBeijingIso(summary.startedAt) : null,
-        finishedAt: toBeijingIso(fields.finishedAt),
-        durationMs: fields.durationMs,
-        nextRunAt: notifyCtx.nextRunAt ? toBeijingIso(notifyCtx.nextRunAt) : null,
-        disabledReason: notifyCtx.disabledReason ?? null,
-        ...(errorMessage ? { error: { message: errorMessage } } : {}),
-      }) as Prisma.InputJsonValue;
-    } catch {
-      // 时间格式化极端失败时的最后底线：裸字符串载荷，总能 JSON 化
-      payload = {
-        runId: String(summary.executionId),
-        taskId: String(summary.taskId),
-        taskName: String(summary.taskName),
-        status: String(summary.status),
-        degraded: true,
-        ...(errorMessage ? { error: { message: String(errorMessage) } } : {}),
-      } as Prisma.InputJsonValue;
-    }
-    out.webhook = { url: notifyCtx.webhookUrl, payload };
+  if (webhookExpected) {
+    out.webhook = degradedWebhook(notifyCtx, summary, fields, errorMessage);
   }
   return out;
+}
+
+interface DegradedWording {
+  /** 邮件主题的后缀段（状态行沿用 fields.status 原文） */
+  subjectSuffix: string;
+  icon: string;
+  footer: string;
+}
+
+/** 纯文本拼接的邮件体（降级通知用）。 */
+function degradedEmail(
+  notifyCtx: NotifyContext,
+  summary: RunSummary,
+  fields: FinalizeFields,
+  errorMessage: string | null,
+  wording: DegradedWording,
+): PreparedOutbox["email"] {
+  const ok = fields.status === "succeeded";
+  const subject = `${wording.icon} [${String(summary.taskName)}] 执行${ok ? "成功" : "失败"}（${wording.subjectSuffix}）`;
+  const lines = [
+    `Task: ${String(summary.taskId)} (${String(notifyCtx.taskName)})`,
+    `Run: ${String(summary.executionId)}`,
+    `Status: ${String(fields.status)}`,
+    `Scheduled: ${summary.scheduledAt.toISOString()}`,
+    `Finished: ${fields.finishedAt.toISOString()}`,
+    `Duration: ${String(fields.durationMs)}ms`,
+    ...(errorMessage ? [`Error: ${errorMessage}`] : []),
+    wording.footer,
+  ];
+  const text = lines.join("\n");
+  const html = `<div>${lines.map((l) => escapeDegradedHtml(l)).join("<br>")}</div>`;
+  return {
+    toAddress: JSON.stringify(notifyCtx.recipients),
+    subject,
+    html,
+    text,
+    attachmentUrl: null,
+  };
 }
 
 /** 终态更新 + 通知 outbox 同一事务（run_id 唯一幂等）。渲染在事务外，DB 瞬时冲突退避重试。
@@ -299,7 +335,10 @@ async function finalizeExecution(
     statusKey,
     executorResult,
   );
-  const notifySnapshot = buildNotifySnapshot(notifyCtx, summary) as unknown as Prisma.InputJsonValue;
+  const notifySnapshot = buildNotifySnapshot(
+    notifyCtx,
+    summary,
+  ) as unknown as Prisma.InputJsonValue;
   // 事务外预渲染：CPU 活不持 DB 锁；正常渲染抛到外层时用纯字符串降级兜底
   // （永不抛），保证 emailExpected/webhookExpected=true 就一定有行——
   // “终态无 outbox”在代码上不可能发生（渲染失败走上面降级，DB 失败则事务回滚终态也不落）。
@@ -378,9 +417,9 @@ async function readCurrentOutcome(
   executionId: string,
   intended: RunOutcome["status"],
 ): Promise<RunOutcome> {
-  const current = await prisma.taskExecution.findUnique({ where: { id: executionId } }).catch(
-    () => null,
-  );
+  const current = await prisma.taskExecution
+    .findUnique({ where: { id: executionId } })
+    .catch(() => null);
   const status = current?.status;
   if (status === "succeeded" || status === "failed" || status === "dead" || status === "timeout") {
     return { executionId, status };
@@ -435,12 +474,33 @@ export async function runTaskWithScheduledAt(
 
     const startedAt = new Date();
     taskInFlight.inc();
-    // 开跑门：pending/running 才开跑；被人抢先终结（对账）则尊重 verdict，不复活执行
-    const began = await prisma.taskExecution.updateMany({
-      where: { id: execution.id, status: { in: ["pending", "running"] } },
-      data: { status: "running" },
-    });
-    if (began.count === 0) {
+    // 开跑门：pending/running 才开跑；被人抢先终结（对账）则尊重 verdict，不复活执行。
+    // 同语句写 hard_deadline_at（DB 时钟 NOW(3)）：本 run 的生存期物理上界 + 余量。
+    // 这是执行行自带的"不可能还活着"期限——对账只认超界判死（构造性零误杀），
+    // 不再依赖租约失效/心跳掉拍这类代理证据。配置中途改动不影响在途判定（期限冻结于开跑时点）。
+    const deadlineSec = Math.ceil(
+      (maxExecutionLifetimeMs(task) + config.EXEC_OVERRUN_MARGIN_MS) / 1000,
+    );
+    // 门谓词按"行从哪来"分两条：
+    // - 经 executionId 领来的行（manual/queued 首跑）：claim 事务已把它翻成 running，
+    //   认 'pending/running'——这个 running 本就是本调用的认领痕迹（补跑翻转必带
+    //   started_at，同样放行是拿回自己翻的行）。
+    // - 本调用刚创建的行（scheduled 首跑 / manual 重试）：认 pending，或
+    //   “running 且 started_at 仍为 NULL"。后者区分两类 running：
+    //   ① 同幂等键 twin 已开跑（正常 join，老行为测试即利用此点）；
+    //   ② 补跑通道把 pending 翻走——翻转必写 started_at（scheduler 手动分支），
+    //      started_at 非空即"行被别实例拿走"→ 0 行让位，不执行（防双副作用）。
+    //   两类判据对 fresh 调用者构成自然的"他方认领"标记。
+    const gateStatusPred =
+      opts.executionId != null && attempt === 1
+        ? Prisma.raw("status IN ('pending', 'running')")
+        : Prisma.raw("(status = 'pending' OR (status = 'running' AND started_at IS NULL))");
+    const began = await prisma.$executeRaw(
+      Prisma.sql`UPDATE task_execution SET status = 'running',
+          hard_deadline_at = DATE_ADD(NOW(3), INTERVAL ${deadlineSec} SECOND)
+        WHERE id = ${execution.id} AND ${gateStatusPred}`,
+    );
+    if (began === 0) {
       taskInFlight.dec();
       const current = await prisma.taskExecution.findUnique({ where: { id: execution.id } });
       const st = current?.status;
@@ -450,6 +510,17 @@ export async function runTaskWithScheduledAt(
           "execution closed before start; respecting existing verdict",
         );
         return { executionId: execution.id, status: st };
+      }
+      if (st === "running") {
+        // 被别实例抢先翻 running（极端：本进程冻结越过补跑宽限）：让位不执行，
+        // 终态由抢到方写。抛错走 runner 的 "failed without outcome" 告警通道，不伪造结果。
+        logger.warn(
+          { execution_id: execution.id },
+          "execution claimed elsewhere before start; standing down without running",
+        );
+        throw new Error(
+          `execution ${execution.id} claimed elsewhere before start; standing down (not double-running)`,
+        );
       }
       throw new Error(`execution ${execution.id} vanished before start`);
     }

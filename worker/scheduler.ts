@@ -1,19 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
+import { config } from "../src/lib/config";
 import { createPool } from "../src/lib/concurrency";
 import { computeNextRun } from "../src/lib/cron";
 import { prisma } from "../src/lib/db";
 import { type HolidayPolicy, adjustForHolidays } from "../src/lib/holiday";
 import { logger } from "../src/lib/logger";
-import { taskClaimDurationMs } from "../src/lib/metrics";
-import { buildDegradedOutbox } from "../src/modules/execution/service";
-import type { NotifyContext, PreparedOutbox, RunSummary } from "../src/modules/notification/service";
-import {
-  buildNotifySnapshot,
-  notificationExpectation,
-  prepareNotificationOutbox,
-  writePreparedOutbox,
-} from "../src/modules/notification/service";
+import { orphanReconciledTotal, taskClaimDurationMs } from "../src/lib/metrics";
+import { buildNotifyConfigSnapshot } from "../src/modules/notification/service";
 import type { RunTaskDefinition } from "../src/modules/execution/service";
 
 /**
@@ -22,8 +16,8 @@ import type { RunTaskDefinition } from "../src/modules/execution/service";
  *   → SETTLE（失败重读定夺）。归属唯一靠写谓词（tick 等值/maxRuns/endsAt/租约），
  *   单语句原子，任意 MySQL/MariaDB 版本、多 pod 同一语义。
  * - 手动运行（run-now）领取：status='pending' AND trigger='manual' 的执行行。
- *   manual 是带外的普通调用：不读不写 task 租约（与定时 tick 的 skip/queue 约束脱钩），
- *   存活证据改走 worker 心跳名单（worker_lease.claimed_run_ids），对账凭名单豁免。
+ *   manual 是带外的普通调用：不读不写 task 租约（与定时 tick 的 skip/queue 约束脱钩）；
+ *   对账判活与 scheduled 同一本账——执行行自带 hard_deadline_at（开跑门写定），不需要代理证据。
  * - 重启对账 + 租约回收（T038）。
  */
 
@@ -145,6 +139,27 @@ const TASK_COLUMNS = Prisma.sql`
   exec_sign_secret AS execSignSecret, system_user_id AS systemUserId
 `;
 
+/**
+ * claim 时点冻结通知配置：执行行带 notify_snapshot 落库，作为"这个 run 开始时
+ * 收件人/notifyOn/模板是什么"的审计快照。对账不再据此发通知（结果未知一律静默，
+ * emailExpected/webhookExpected=false），它只用于事后解释旧 run 的通知配置口径。
+ */
+function notifySnapshotForClaim(row: DueRow): Prisma.InputJsonValue {
+  return buildNotifyConfigSnapshot({
+    tenantId: row.tenantId,
+    taskName: row.taskName,
+    recipients: (parseJsonColumn(row.recipients, []) as string[]) ?? [],
+    notifyOn: (parseJsonColumn(row.notifyOn, []) as string[]) ?? [],
+    webhookUrl: row.webhookUrl,
+    systemUserId: row.systemUserId ?? null,
+    emailSubjectTemplate: row.emailSubjectTemplate,
+    emailBodyTemplate: row.emailBodyTemplate,
+    emailSubjectTemplateFailed: row.emailSubjectTemplateFailed,
+    emailBodyTemplateFailed: row.emailBodyTemplateFailed,
+    emailAttachmentUrlTemplate: row.emailAttachmentUrlTemplate,
+  }) as unknown as Prisma.InputJsonValue;
+}
+
 /** 假日调整（skipHolidays=false 直接返回原值，零开销；失败 fail-open 在 holiday 模块内）。 */
 async function applyTaskHolidays(
   next: Date | null,
@@ -227,7 +242,12 @@ interface DuePlan {
  * advanceTo 非空 → 任务继续，无原因；为空 → 按 maxRuns → endsAt → runAt → 无未来计划判定。
  */
 export function resolveAutoStopReason(
-  row: { runAt: Date | null; endsAt: Date | null; maxRuns: number | bigint | null; consumedRuns: number | bigint },
+  row: {
+    runAt: Date | null;
+    endsAt: Date | null;
+    maxRuns: number | bigint | null;
+    consumedRuns: number | bigint;
+  },
   tick: Date,
   rawNext: Date | null,
   advanceTo: Date | null,
@@ -274,7 +294,13 @@ async function planDueRow(row: DueRow, now: Date): Promise<DuePlan> {
   // 走原领取路径执行一次并停用（既有语义）
   const next = await applyTaskHolidays(rawNext, row);
   const advanceTo = next && row.endsAt && next.getTime() > row.endsAt.getTime() ? null : next;
-  return { row, tick, advanceTo, action: "claim", stopReason: resolveAutoStopReason(row, tick, next, advanceTo) };
+  return {
+    row,
+    tick,
+    advanceTo,
+    action: "claim",
+    stopReason: resolveAutoStopReason(row, tick, next, advanceTo),
+  };
 }
 
 /**
@@ -321,7 +347,13 @@ async function settleFailedClaim(plan: DuePlan, workerId: string): Promise<void>
     if (Number(fresh.consumedRuns ?? 0) >= Number(fresh.maxRuns)) {
       await prisma.task.updateMany({
         where: { id: row.id, nextRunAt: tick },
-        data: { nextRunAt: null, enabled: false, disabledReason: "max_runs", disabledAt: new Date(), disabledBy: workerId },
+        data: {
+          nextRunAt: null,
+          enabled: false,
+          disabledReason: "max_runs",
+          disabledAt: new Date(),
+          disabledBy: workerId,
+        },
       });
       return;
     }
@@ -329,7 +361,13 @@ async function settleFailedClaim(plan: DuePlan, workerId: string): Promise<void>
   if (fresh.endsAt && tick.getTime() > fresh.endsAt.getTime()) {
     await prisma.task.updateMany({
       where: { id: row.id, nextRunAt: tick },
-      data: { nextRunAt: null, enabled: false, disabledReason: "ends_at", disabledAt: new Date(), disabledBy: workerId },
+      data: {
+        nextRunAt: null,
+        enabled: false,
+        disabledReason: "ends_at",
+        disabledAt: new Date(),
+        disabledBy: workerId,
+      },
     });
   }
   // 租约竞输：下轮再领
@@ -358,9 +396,7 @@ export async function claimDueItems(
   const blocked = (await prisma.$queryRaw(blockedTasksSelectSql(batchSize))) as DueRow[];
   // 假日计算并行（并发 8 写死；isHoliday 自带 24h 缓存+同 tick 去重，同天同 zone 基本 1 次 API）
   const holidayPool = createPool(8);
-  const plans = await Promise.all(
-    due.map((row) => holidayPool.run(() => planDueRow(row, now))),
-  );
+  const plans = await Promise.all(due.map((row) => holidayPool.run(() => planDueRow(row, now))));
   const blockedPlans = await Promise.all(
     blocked.map((row) => holidayPool.run(() => planDueRow(row, now))),
   );
@@ -538,6 +574,7 @@ export async function claimDueItems(
             trigger: kind,
             status: status as "pending" | "skipped",
             systemUserId: row.systemUserId,
+            notifySnapshot: notifySnapshotForClaim(row),
           },
         });
         // 配额计数：queued 排队行创建即占配额（skipped 审计行不占）；只在真实创建时 +1，P2002 不加
@@ -583,6 +620,11 @@ export async function claimDueItems(
             WHERE id = ${row.id}
           `,
         );
+        // 快照改按本领取时刻刷新（create 时点可能早于真正运行，配置被编辑过）
+        await tx.taskExecution.update({
+          where: { id: exec.id },
+          data: { notifySnapshot: notifySnapshotForClaim(row) },
+        });
         items.push({
           kind: "manual",
           trigger: "queued",
@@ -602,6 +644,11 @@ export async function claimDueItems(
       if (manualClaimed === 0) {
         continue;
       }
+      // run-now 行创建在带外（无租约语义），快照随本领取事务落库（领取时刻冻结）
+      await tx.taskExecution.update({
+        where: { id: exec.id },
+        data: { notifySnapshot: notifySnapshotForClaim(row) },
+      });
       items.push({
         kind: "manual",
         trigger: "manual",
@@ -771,6 +818,8 @@ export async function reclaimExpiredLeases(now = new Date()): Promise<number> {
 /**
  * 执行中任务租约续期：长任务不丢租约 → 不被别实例/回收重复领取（恰好一次）。
  * 只续「自己认领」的行（claimed_by = workerId），不会拖走别人的任务。
+ * 时钟单一来源：续期用 DB 时钟 DATE_ADD(NOW(), ...)，与领取/判定谓词的 NOW() 同源——
+ * 应用时钟不参与租约写入（比较双方的时间戳必须写读同源，±8h 事故教训的推广）。
  * @returns 续租成功的行数（小于 ids.length 说明有任务已丢租约/被接管）。
  */
 export async function renewTaskLeases(
@@ -781,193 +830,93 @@ export async function renewTaskLeases(
   if (ids.length === 0) {
     return 0;
   }
-  const result = await prisma.task.updateMany({
-    where: { id: { in: ids }, claimedBy: workerId },
-    data: { claimedUntil: new Date(Date.now() + leaseSeconds * 1000) },
-  });
-  return result.count;
+  return prisma.$executeRaw(Prisma.sql`
+    UPDATE task
+    SET claimed_until = DATE_ADD(NOW(), INTERVAL ${leaseSeconds} SECOND)
+    WHERE id IN (${Prisma.join(ids)}) AND claimed_by = ${workerId}
+  `);
 }
 
 /**
- * 孤儿执行对账（重启/周期调用）：worker 死亡遗留的 running 执行行 → 整定为 failed，
- * 并清掉其 task 上已过期的认领。**不重跑**（HTTP 可能已发出，避免双副作用）。
- * 两本账分开判：
- * - scheduled/queued：看 task 租约（原逻辑；被活 worker 认领公示的同样放行，防认领公示竞态窗）。
- * - manual（带外调用）：不看牌子，看活 worker 认领名单 + 60s 公示宽限（认领打戳，名单未公示前不判死）。
- * 整定 failed 同步写通知 outbox（P0-4：与 finalize 同口径；worker 出事正是 failed 订阅要告警的时刻；
- * 任务已删则只整定状态）。渲染失败走降级兜底，DB 失败则整行回滚下轮再判。
- * 幂等：只改仍为 running 的行；生命行（租约未过期/被活 worker 认领）不受影响。
+ * 孤儿执行对账（deadline 法，2026-10-19 生产级重构）：
+ * 判据唯一且构造性零误杀——执行行的 hard_deadline_at 由开跑门（service.ts）写定：
+ * 开跑（DB NOW(3)）+ maxExecutionLifetimeMs（retry.ts，与退避封顶公式同源）+ EXEC_OVERRUN_MARGIN_MS。
+ * `NOW(3) > hard_deadline_at` 即"物理上不可能还活着"：连最坏情况的重试链都注定被
+ * withTimeout 杀掉、finalize 持久化重试窗也已过。不再依赖「租约失效」「心跳掉拍」
+ * 这类代理存活证据（旧实现三方证据对齐失败就会误杀活任务），manual 与调度家族一套判据。
+ * 语义保持：
+ * - 一律静默整定 failed（结果未知不发通知，emailExpected/webhookExpected=false）
+ * - **不重跑**（HTTP 可能已发出，防双副作用）；P0-3 verdict 竞态门不变（迟到 finalize 认输）
+ * - 幂等：只改仍为 running 的行
+ * - 清该 task 上已过期租约（与 reclaimExpiredLeases 收敛，不改变领取语义）
+ * 时钟单一来源：判定基点与 deadline 全部是 DB 时钟（NOW(3)），应用时钟不参与比较
+ * （±8h 事故教训的推广：比较双方的时间戳必须写读同源）。
+ * legacy 行（hard_deadline_at 为 NULL，旧版本遗留）：回退用 task 配置推导同一上界公式，
+ * 由 started_at（同为 DB 时钟写）起算，无 started_at 用 created_at。
+ * 处理上限 take 200/轮，积压多轮消化；循环调用到 handled==0 为止即收敛。
  */
-/** 活 worker 判定窗：心跳默认 10s，6 倍余量；心跳配得更疏的部署按需调大。 */
-const WORKER_LIVENESS_MS = 60_000;
-/** 带外 manual 的公示宽限：认领打戳后 60s 内即使名单未公示也不判死（含发版混合窗口）。 */
-const MANUAL_ORPHAN_GRACE_MS = 60_000;
+const ORPHAN_BATCH = 200;
 
-export async function reconcileOrphanExecutions(
-  now = new Date(),
-  workerStaleAfterMs = WORKER_LIVENESS_MS,
-): Promise<number> {
-  // 活 worker 的认领名单（manual 存活证据；advance 锁行等非数组直接跳过）
-  const liveLeases = await prisma.workerLease.findMany({
-    where: { lastHeartbeatAt: { gt: new Date(now.getTime() - workerStaleAfterMs) } },
-    select: { claimedRunIds: true },
-  });
-  const claimedAlive = new Set<string>();
-  for (const w of liveLeases) {
-    const ids = w.claimedRunIds as unknown;
-    if (!Array.isArray(ids)) {
-      continue;
-    }
-    for (const id of ids) {
-      if (typeof id === "string") {
-        claimedAlive.add(id);
-      }
-    }
-  }
-  const orphans = await prisma.taskExecution.findMany({
-    where: {
-      status: "running",
-      task: { is: { OR: [{ claimedUntil: { lt: now } }, { claimedUntil: null }] } },
-    },
-    select: {
-      id: true,
-      taskId: true,
-      startedAt: true,
-      createdAt: true,
-      trigger: true,
-      task: {
-        select: {
-          tenantId: true,
-          name: true,
-          recipients: true,
-          notifyOn: true,
-          webhookUrl: true,
-          systemUserId: true,
-          emailSubjectTemplate: true,
-          emailBodyTemplate: true,
-          emailSubjectTemplateFailed: true,
-          emailBodyTemplateFailed: true,
-          emailAttachmentUrlTemplate: true,
-          nextRunAt: true,
-          disabledReason: true,
-        },
-      },
-    },
-    take: 200,
-  });
-  if (orphans.length === 0) {
+export async function reconcileOrphanExecutions(): Promise<number> {
+  const marginSec = Math.ceil(config.EXEC_OVERRUN_MARGIN_MS / 1000);
+  const rows = (await prisma.$queryRaw(Prisma.sql`
+    SELECT e.id, e.task_id AS taskId, e.started_at AS startedAt, e.created_at AS createdAt,
+           e.hard_deadline_at AS hardDeadlineAt
+    FROM task_execution e
+    JOIN task t ON t.id = e.task_id
+    WHERE e.status = 'running'
+      AND (
+        (e.hard_deadline_at IS NOT NULL AND e.hard_deadline_at < NOW(3))
+        OR
+        (e.hard_deadline_at IS NULL AND TIME_TO_SEC(TIMEDIFF(NOW(3), COALESCE(e.started_at, e.created_at))) >
+          ROUND(t.max_attempts * (t.timeout_ms / 1000)
+            + (t.max_attempts - 1) * GREATEST(30000, IFNULL(t.retry_delay_ms, 1000)) / 1000
+            + ${marginSec}))
+      )
+    ORDER BY e.created_at
+    LIMIT ${ORPHAN_BATCH}
+  `)) as Array<{
+    id: string;
+    taskId: string;
+    startedAt: Date | string | null;
+    createdAt: Date | string;
+    hardDeadlineAt: Date | string | null;
+  }>;
+  if (rows.length === 0) {
     return 0;
   }
   let handled = 0;
-  for (const row of orphans) {
-    if (row.trigger === "manual") {
-      // 带外调用不看牌子：活名单里有 → 还活着；打戳 60s 内 → 公示中；都不满足才是孤儿
-      const bornAt = (row.startedAt ?? row.createdAt)?.getTime() ?? 0;
-      if (claimedAlive.has(row.id) || now.getTime() - bornAt < MANUAL_ORPHAN_GRACE_MS) {
-        continue;
-      }
-    } else if (claimedAlive.has(row.id)) {
-      // 调度家族主要看牌子，但被活 worker 认领公示的同样放行（认领与公示的竞态窗）
-      continue;
-    }
-    const finishedAt = new Date();
-    // 措辞诚实：牌子过期≠活干砸了，只是失联；结果未知，不撒谎
-    const errorMessage = "interrupted: worker lease expired (execution may still be running)";
-    // 按当时任务配置组通知上下文（任务已删则只整定状态）
-    const t = row.task;
-    const notifyCtx: NotifyContext | null = t
-      ? {
-          tenantId: t.tenantId,
-          taskId: row.taskId,
-          taskName: t.name,
-          recipients: (t.recipients as string[]) ?? [],
-          notifyOn: (t.notifyOn as string[]) ?? [],
-          webhookUrl: t.webhookUrl,
-          nextRunAt: t.nextRunAt ?? null,
-          disabledReason: t.disabledReason ?? null,
-          webhookSecretBytes: null,
-          systemUserId: t.systemUserId,
-          emailSubjectTemplate: t.emailSubjectTemplate,
-          emailBodyTemplate: t.emailBodyTemplate,
-          emailSubjectTemplateFailed: t.emailSubjectTemplateFailed,
-          emailBodyTemplateFailed: t.emailBodyTemplateFailed,
-          emailAttachmentUrlTemplate: t.emailAttachmentUrlTemplate,
-        }
-      : null;
-    const summary: RunSummary | null = notifyCtx
-      ? {
-          executionId: row.id,
-          taskId: row.taskId,
-          taskName: notifyCtx.taskName,
-          status: "failed",
-          scheduledAt: row.startedAt ?? row.createdAt,
-          startedAt: row.startedAt,
-          finishedAt,
-          durationMs: row.startedAt ? finishedAt.getTime() - row.startedAt.getTime() : null,
-          errorMessage,
-        }
-      : null;
-    let prepared: PreparedOutbox | null = null;
-    let emailExpected = false;
-    let webhookExpected = false;
-    // Prisma Json 列不接受 null 字面量，无快照时用 DbNull
-    let notifySnapshot: Prisma.InputJsonValue | Prisma.NullTypes.DbNull = Prisma.DbNull;
-    if (notifyCtx && summary) {
-      ({ emailExpected, webhookExpected } = notificationExpectation(notifyCtx, "failed"));
-      notifySnapshot = buildNotifySnapshot(notifyCtx, summary) as unknown as Prisma.InputJsonValue;
-      try {
-        prepared = await prepareNotificationOutbox(notifyCtx, summary);
-      } catch (error) {
-        logger.error(
-          { err: (error as Error).message, run_id: row.id },
-          "reconcile render failed, using degraded fallback",
-        );
-        prepared = buildDegradedOutbox(
-          notifyCtx,
-          summary,
-          {
-            status: "failed",
-            startedAt: summary.startedAt ?? finishedAt,
-            finishedAt,
-            durationMs: summary.durationMs ?? 0,
-          },
-          errorMessage,
-          emailExpected,
-          webhookExpected,
-        );
-      }
-    }
-    const updated = await prisma.$transaction(async (tx) => {
-      const hit = await tx.taskExecution.updateMany({
-        where: { id: row.id, status: "running" },
-        data: {
-          status: "failed",
-          finishedAt,
-          durationMs: row.startedAt ? finishedAt.getTime() - row.startedAt.getTime() : null,
-          error: { class: "timeout", message: errorMessage },
-          emailExpected,
-          webhookExpected,
-          notifySnapshot,
-        },
-      });
-      if (hit.count === 0 || !notifyCtx || !summary) {
-        return hit.count;
-      }
-      try {
-        await writePreparedOutbox(notifyCtx, summary, prepared, tx);
-      } catch (error) {
-        // run_id 唯一：并发对账重复补单则忽略；其他错误回滚整行，下轮再判
-        if ((error as { code?: string }).code !== "P2002") {
-          throw error;
-        }
-      }
-      return hit.count;
+  for (const row of rows) {
+    const startedMs = Date.parse(
+      row.startedAt != null ? String(row.startedAt) : String(row.createdAt),
+    );
+    // 措辞诚实：超界≠知道任务实际结果，只是物理上不可能还有人在写终态；结果未知，不撒谎
+    const errorMessage = `interrupted: execution exceeded hard_deadline_at (row provably no longer able to finalize); deadline=${row.hardDeadlineAt ? new Date(row.hardDeadlineAt as Date).toISOString() : "null(legacy bound)"}`;
+    // 一律静默整定：结果未知（超界≠失败），无从"按结果发"就不发
+    //（emailExpected/webhookExpected=false，不写 outbox）；失败信号由下一次正常
+    // tick 的真实终态兜底。notify_snapshot 是开跑时刻的审计快照，此处不动。
+    const updated = await prisma.taskExecution.updateMany({
+      where: { id: row.id, status: "running" },
+      data: {
+        status: "failed",
+        finishedAt: new Date(),
+        durationMs: Number.isFinite(startedMs) ? Date.now() - startedMs : null,
+        error: { class: "orphan", message: errorMessage },
+        emailExpected: false,
+        webhookExpected: false,
+      },
     });
-    if (updated === 0) {
+    if (updated.count === 0) {
       continue;
     }
     handled += 1;
-    // 清过期认领（若该 task 已被活 worker 接管则这步自然无行可改）
+    orphanReconciledTotal.inc();
+    const orphanAgeMs = Number.isFinite(startedMs) ? Date.now() - startedMs : null;
+    logger.warn(
+      { runId: row.id, taskId: row.taskId, orphanAgeMs, hardDeadlineAt: row.hardDeadlineAt },
+      "orphan running execution reconciled to failed (past hard_deadline_at; no notification: result unknown)",
+    );
+    // 清过期租约（若该 task 已被活 worker 接管则这步自然无行可改；不触碰新租约）
     await prisma.task.updateMany({
       where: { id: row.taskId, claimedUntil: { lt: new Date() } },
       data: { claimedBy: null, claimedUntil: null },

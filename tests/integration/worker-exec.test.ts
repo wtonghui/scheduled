@@ -252,8 +252,7 @@ describe("worker execution", () => {
       claimDueTasks("worker-y", 60, 10),
     ]);
     const hits =
-      a.filter((c) => c.task.id === task.id).length +
-      b.filter((c) => c.task.id === task.id).length;
+      a.filter((c) => c.task.id === task.id).length + b.filter((c) => c.task.id === task.id).length;
     expect(hits).toBe(1); // 同一 tick 只出一行领取，输家走 settle 跳过
     const row = await prisma.task.findUnique({ where: { id: task.id } });
     expect(["worker-x", "worker-y"]).toContain(row?.claimedBy);
@@ -315,6 +314,38 @@ describe("worker execution", () => {
     ]);
     expect(a.status).toBe("succeeded");
     expect(b.status).toBe("succeeded");
+  });
+
+  it("stolen pending scheduled row (reclaim flip wrote started_at) → stand down, no double-run", async () => {
+    const task = await createTestTask(tenantId, { taskType: "noop" });
+    const scheduledAt = new Date();
+    const stolen = await prisma.taskExecution.create({
+      data: {
+        taskId: task.id,
+        idempotencyKey: `${task.id}:${scheduledAt.toISOString()}:a1`,
+        scheduledAt,
+        attempt: 1,
+        trigger: "scheduled",
+        status: "running",
+        // 补跑通道翻转的标记（scheduler.ts 手动分支写 started_at）
+        startedAt: new Date(),
+      },
+    });
+    const error = await runTaskWithScheduledAt(
+      taskFor(task.id, { url: `${baseUrl}/ok` }, { maxAttempts: 1 }),
+      scheduledAt,
+      "scheduled",
+    ).then(
+      (outcome) => null,
+      (e: unknown) => e as Error,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain("claimed elsewhere");
+    // 让位：不开跑（无 HTTP 副作用）、不写 hard_deadline_at（期限归抢到方）
+    expect(requests.filter((r) => r.url.startsWith("/ok"))).toHaveLength(0);
+    const row = await prisma.taskExecution.findUnique({ where: { id: stolen.id } });
+    expect(row?.status).toBe("running");
+    expect(row?.hardDeadlineAt).toBeNull();
   });
 
   it("streaming (SSE) task succeeds and enqueues the email only after the stream is fully consumed", async () => {
@@ -421,7 +452,7 @@ describe("worker execution", () => {
     expect(hit).toBeDefined();
   });
 
-  it("reconciles orphaned running executions whose task lease expired (no re-run)", async () => {
+  it("reconciles running executions past hard_deadline_at (no re-run, lease cleaned)", async () => {
     const task = await createTestTask(tenantId, { nextRunAt: new Date(Date.now() - 5000) });
     const exec = await prisma.taskExecution.create({
       data: {
@@ -431,7 +462,7 @@ describe("worker execution", () => {
         attempt: 1,
         trigger: "scheduled",
         status: "running",
-        startedAt: new Date(Date.now() - 120_000),
+        hardDeadlineAt: new Date(Date.now() - 30_000),
       },
     });
     // 模拟死 worker：task 租约早已过期
@@ -446,6 +477,29 @@ describe("worker execution", () => {
     const taskAfter = await prisma.task.findUnique({ where: { id: task.id } });
     expect(taskAfter?.claimedBy).toBeNull();
     expect(taskAfter?.claimedUntil).toBeNull();
+  });
+
+  it("spares running executions within hard_deadline_at even with expired lease (no erroneous interruption)", async () => {
+    const task = await createTestTask(tenantId, { nextRunAt: new Date(Date.now() - 5000) });
+    const exec = await prisma.taskExecution.create({
+      data: {
+        taskId: task.id,
+        idempotencyKey: `${task.id}:live:a1`,
+        scheduledAt: new Date(Date.now() - 60_000),
+        attempt: 1,
+        trigger: "scheduled",
+        status: "running",
+        // 期限在未来：租约过期也不判死（旧实现此处会误杀）
+        hardDeadlineAt: new Date(Date.now() + 60_000),
+      },
+    });
+    await prisma.task.update({
+      where: { id: task.id },
+      data: { claimedBy: "wk-live", claimedUntil: new Date(Date.now() - 30_000) },
+    });
+    await reconcileOrphanExecutions();
+    const row = await prisma.taskExecution.findUnique({ where: { id: exec.id } });
+    expect(row?.status).toBe("running");
   });
 
   it("signs task callback headers (scheduled → trigger 1, runId matches)", async () => {
