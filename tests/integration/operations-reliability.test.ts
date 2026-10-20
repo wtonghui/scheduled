@@ -3,6 +3,7 @@ import { prisma } from "../../src/lib/db";
 import { claimDueItems, reconcileOrphanExecutions, recoverWorkerState, advanceMissedRuns } from "../../worker/scheduler";
 import { runArchiveOnce, purgeArchivedRows } from "../../worker/archive";
 import { isWorkerReady } from "../../src/lib/worker-readiness";
+import { resolveInterruptedExecution } from "../../src/modules/execution/repository";
 import { runTaskNow, cancelPendingExecutions } from "../../src/modules/task/service";
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
@@ -104,4 +105,18 @@ it("purges archive history beyond its explicit final retention window", async ()
   await purgeArchivedRows();
   const rows = await prisma.$queryRawUnsafe<Array<{ n: bigint }>>("SELECT COUNT(*) AS n FROM task_execution_archive WHERE id = ?", run.id);
   expect(Number(rows[0]?.n)).toBe(0);
+});
+
+it("records an operator's verified result without resending the external request", async () => {
+  const { tenantId, task } = await setup();
+  const run = await prisma.taskExecution.create({ data: {
+    taskId: task.id, idempotencyKey: `resolve-${task.id}`, scheduledAt: new Date(), attempt: 1,
+    trigger: "manual", status: "interrupted", error: { class: "orphan", message: "unknown" },
+  } });
+  await resolveInterruptedExecution(tenantId, run.id, "succeeded", "已核验下游流水", "operator-token");
+  const resolved = await prisma.taskExecution.findUniqueOrThrow({ where: { id: run.id } });
+  expect(resolved.status).toBe("succeeded");
+  expect(resolved.error).toMatchObject({ resolution: { note: "已核验下游流水", actor: "operator-token" } });
+  expect(await prisma.emailLog.count({ where: { runId: run.id } })).toBe(0);
+  await expect(resolveInterruptedExecution(tenantId, run.id, "failed", "重复确认", "operator-token")).rejects.toMatchObject({ status: 409 });
 });
