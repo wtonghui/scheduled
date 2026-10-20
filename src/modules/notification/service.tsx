@@ -391,11 +391,14 @@ function stripHtml(html: string): string {
 /**
  * 邮件正文/标题钳制：结果数据经模板插值后体量不可控，超大正文会触发
  * P2000（列容量超限）——终态与通知同事务，通知建不出来 = 终态写不出 =
- * 执行行卡 running 交对账误判。列已升 MEDIUMTEXT，此处再按字符数钳制
- * （1M 字符 ≤ 4MB UTF-8，远低于列容量，也在 SMTP 实践限制内），
- * 截断留痕，保证 finalize 永不被通知内容毒死。
+ * 执行行卡 running 交对账误判。
+ *
+ * 正文列已升 MEDIUMTEXT(16MB 字节)，钳制值顶到列的真实容量：4M 字符
+ * （UTF-8 最坏 4 字节/字符 = 16MB）——任何列里装得下的内容都不截断，
+ * 只有连列都装不下、必然 P2000 的才在此挡住，保证 finalize 永不被
+ * 通知内容毒死。subject 列仍是 varchar(255)，按列宽钳制。
  */
-const EMAIL_BODY_MAX_CHARS = 1_000_000;
+const EMAIL_BODY_MAX_CHARS = 4_000_000;
 const EMAIL_SUBJECT_MAX_CHARS = 255;
 
 function clampEmailBody(value: string, logTag: { taskId?: string; runId?: string }): string {

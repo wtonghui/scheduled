@@ -231,9 +231,9 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
     expect(out.text).toContain("点击查看本次执行详情：http://www.xxx.com/yyy/zzz");
   });
 
-  it("clamps oversized interpolated body/subject instead of poisoning finalize (P2000 regression)", async () => {
-    // 复现 2026-10-19 生产事故：结果数据插值后正文超过列容量 → emailLog.create P2000
-    // → 终态+通知同事务失败 → 执行行卡 running。钳制后必须可落库且留截断痕。
+  it("keeps oversized interpolated body intact up to MEDIUMTEXT capacity (P2000 regression)", async () => {
+    // 复现 2026-10-19 生产事故体量（1.1M 字符，曾撑爆 TEXT 64KB）：列升 MEDIUMTEXT
+    // 后此类内容必须全量保留、不截断，终态正常落库。
     const hugeResult = {
       ...summary,
       result: {
@@ -251,8 +251,33 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
       subject: "结果 — {rows}",
       body: "查询结果：{rows}",
     });
+    expect(out.html).toContain("x".repeat(1_100_000));
+    expect(out.html).not.toContain("[内容过长已截断]");
+    expect(out.subject.length).toBeLessThanOrEqual(255);
+  });
+
+  it("clamps beyond-MEDIUMTEXT body so finalize can never be poisoned", async () => {
+    // 超过列真实容量（4M 字符 = 16MB UTF-8 最坏情况）的内容连列都装不下，
+    // 必然 P2000——钳制在此挡住，截断留痕。
+    const overCap = {
+      ...summary,
+      result: {
+        status: 200,
+        redirects: [],
+        attempt: 1,
+        data: {
+          code: 200,
+          msg: "ok",
+          data: { rows: "x".repeat(4_500_000) },
+        },
+      },
+    };
+    const out = await renderTaskEmail(overCap, {
+      subject: "结果 — {rows}",
+      body: "查询结果：{rows}",
+    });
     // 美化器会在正文后追加按钮页脚，故用 toContain 而非 endsWith；长度留页脚余量
-    expect(out.html.length).toBeLessThanOrEqual(1_000_000 + 8192);
+    expect(out.html.length).toBeLessThanOrEqual(4_000_000 + 8192);
     expect(out.html).toContain("[内容过长已截断]");
     expect(out.text.endsWith("[内容过长已截断]")).toBe(true);
     expect(out.subject.length).toBeLessThanOrEqual(255);
