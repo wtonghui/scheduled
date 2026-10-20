@@ -157,9 +157,11 @@ async function postWebhook(
       throw error;
     }
     if (res.status < 300 || res.status >= 400) {
+      await res.body?.cancel();
       return res;
     }
     const location = res.headers.get("location");
+    await res.body?.cancel();
     if (!location) {
       return res;
     }
@@ -257,6 +259,7 @@ export async function runWebhookRelayOnce(limit = config.RELAY_BATCH_SIZE): Prom
   await Promise.allSettled(
     rows.map((row) =>
       pool.run(async () => {
+        const claimDeadline = new Date(Date.now() + STALE_IN_PROGRESS_MS);
         // 熔断/按域限流在认领前判定：熔断中的 host 直接推后 nextRetryAt，不占并发槽；
         // 同 host 在途超限留到下轮，防单个慢下游占满全局池。
         const host = hostOf(row.webhookUrl);
@@ -293,7 +296,7 @@ export async function runWebhookRelayOnce(limit = config.RELAY_BATCH_SIZE): Prom
           // 显式认领 deadline（= Redis TTL 语义）：回收只看它，不看 updatedAt
           data: {
             status: "in_progress",
-            nextRetryAt: new Date(Date.now() + STALE_IN_PROGRESS_MS),
+            nextRetryAt: claimDeadline,
           },
         });
         if (claimed.count === 0) {
@@ -327,8 +330,8 @@ export async function runWebhookRelayOnce(limit = config.RELAY_BATCH_SIZE): Prom
       const res = await postWebhook(row.webhookUrl, body, extraHeaders);
 
       if (res.status >= 200 && res.status < 300) {
-        await prisma.webhookDelivery.update({
-          where: { id: row.id },
+        const completed = await prisma.webhookDelivery.updateMany({
+          where: { id: row.id, status: "in_progress", nextRetryAt: claimDeadline },
           data: {
             status: "sent",
             sentAt: new Date(),
@@ -337,6 +340,7 @@ export async function runWebhookRelayOnce(limit = config.RELAY_BATCH_SIZE): Prom
             attempts: { increment: 1 },
           },
         });
+        if (!completed.count) return;
         delivered += 1;
         webhookSentTotal.inc();
         if (host) {
@@ -360,8 +364,8 @@ export async function runWebhookRelayOnce(limit = config.RELAY_BATCH_SIZE): Prom
       }
       const permanent = !retryable || row.attempts + 1 >= row.maxAttempts;
       if (permanent) {
-        await prisma.webhookDelivery.update({
-          where: { id: row.id },
+        await prisma.webhookDelivery.updateMany({
+          where: { id: row.id, status: "in_progress", nextRetryAt: claimDeadline },
           data: { ...base, status: "dead" },
         });
         logger.error({ run_id: row.runId, attempts }, "webhook dead-lettered");
@@ -371,8 +375,8 @@ export async function runWebhookRelayOnce(limit = config.RELAY_BATCH_SIZE): Prom
           { run_id: row.runId, attempts, err: (error as Error).message },
           "webhook delivery failed, will retry",
         );
-        await prisma.webhookDelivery.update({
-          where: { id: row.id },
+        await prisma.webhookDelivery.updateMany({
+          where: { id: row.id, status: "in_progress", nextRetryAt: claimDeadline },
           data: {
             ...base,
             status: "failed",

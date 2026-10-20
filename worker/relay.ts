@@ -351,6 +351,7 @@ export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promis
   await Promise.allSettled(
     rows.map((row) =>
       pool.run(async () => {
+        const claimDeadline = new Date(Date.now() + STALE_IN_PROGRESS_MS);
         const claimed = await prisma.emailLog.updateMany({
           where: {
             id: row.id,
@@ -369,7 +370,7 @@ export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promis
           // 显式认领 deadline（= Redis TTL 语义）：回收只看它，不看 updatedAt
           data: {
             status: "in_progress",
-            nextRetryAt: new Date(Date.now() + STALE_IN_PROGRESS_MS),
+            nextRetryAt: claimDeadline,
           },
         });
         if (claimed.count === 0) {
@@ -422,8 +423,8 @@ export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promis
             failedProviderResponse = result.providerResponse;
             throw (result.error ?? new Error("mail provider reported failure")) as Error;
           }
-          await prisma.emailLog.update({
-            where: { id: row.id },
+          const completed = await prisma.emailLog.updateMany({
+            where: { id: row.id, status: "in_progress", nextRetryAt: claimDeadline },
             data: {
               status: "sent",
               sentAt: new Date(),
@@ -432,6 +433,7 @@ export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promis
               attempts: { increment: 1 },
             },
           });
+          if (!completed.count) return;
           delivered += 1;
           emailSentTotal.inc();
         } catch (error) {
@@ -443,8 +445,8 @@ export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promis
           };
           emailFailedTotal.inc();
           if (attempts >= row.maxAttempts) {
-            await prisma.emailLog.update({
-              where: { id: row.id },
+            await prisma.emailLog.updateMany({
+              where: { id: row.id, status: "in_progress", nextRetryAt: claimDeadline },
               data: { ...base, status: "dead" },
             });
             logger.error({ run_id: row.runId, attempts }, "email dead-lettered");
@@ -456,8 +458,8 @@ export async function runEmailRelayOnce(limit = config.RELAY_BATCH_SIZE): Promis
                 "email delivery failed, will retry",
               );
             }
-            await prisma.emailLog.update({
-              where: { id: row.id },
+            await prisma.emailLog.updateMany({
+              where: { id: row.id, status: "in_progress", nextRetryAt: claimDeadline },
               data: {
                 ...base,
                 status: retryable ? "failed" : "dead",

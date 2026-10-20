@@ -15,6 +15,7 @@ import { runArchiveOnce } from "./archive";
 import { runEmailRelayOnce } from "./relay";
 import { createRunner } from "./runner";
 import { startMetricsServer } from "./metrics-server";
+import { createDispatcher } from "./dispatch";
 import type { Server } from "node:http";
 import {
   claimDueItems,
@@ -22,6 +23,7 @@ import {
   reconcileOrphanExecutions,
   renewTaskLeases,
   recoverWorkerState,
+  releaseUnstartedClaims,
 } from "./scheduler";
 import { runWebhookRelayOnce } from "./webhook-relay";
 
@@ -47,6 +49,10 @@ const shutdownController = new AbortController();
 const runner = createRunner(config.WORKER_MAX_CONCURRENCY, {
   abortSignal: shutdownController.signal,
 });
+const dispatcher = createDispatcher(
+  (capacity) => claimDueItems(workerId, LEASE_SECONDS, Math.min(BATCH_SIZE, capacity)),
+  (items) => runner.submit(items), releaseUnstartedClaims,
+);
 let shuttingDown = false;
 let metricsServer: Server | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -190,10 +196,7 @@ async function runLoop(): Promise<void> {
     try {
       const free = runner.freeSlots;
       if (free > 0) {
-        const claimed = await claimDueItems(workerId, LEASE_SECONDS, Math.min(BATCH_SIZE, free));
-        if (claimed.length > 0) {
-          runner.submit(claimed);
-        }
+        await dispatcher.run(free);
       }
     } catch (error) {
       logger.error({ err: (error as Error).message }, "poll cycle failed (will retry)");
@@ -248,6 +251,7 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
     logger.warn("drain grace exceeded; aborting in-flight tasks");
     shutdownController.abort();
   }, config.SHUTDOWN_GRACE_MS);
+  await Promise.race([dispatcher.stop().catch((error) => logger.warn({ err: error }, "claim drain failed")), sleep(config.SHUTDOWN_GRACE_MS)]);
   await runner.drain(config.SHUTDOWN_GRACE_MS + 2000);
   clearTimeout(forceAbort);
   // 排空完成才停循环、断连——先掐证据再排水是旧实现的误杀根因，顺序已锁死

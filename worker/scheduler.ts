@@ -873,6 +873,13 @@ export async function recoverWorkerState(): Promise<void> {
   }
 }
 
+export async function releaseUnstartedClaims(items: ClaimItem[]): Promise<void> {
+  const tokens = items.flatMap((item) => item.claimToken ? [item.claimToken] : []);
+  if (!tokens.length) return;
+  await prisma.taskExecution.updateMany({ where: { status: "pending", claimToken: { in: tokens } },
+    data: { claimToken: null, claimExpiresAt: null } });
+}
+
 /**
  * 执行中任务租约续期：长任务不丢租约 → 不被别实例/回收重复领取（恰好一次）。
  * 只续「自己认领」的行（claimed_by = workerId），不会拖走别人的任务。
