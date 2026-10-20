@@ -1,7 +1,8 @@
 import { afterEach, expect, it } from "vitest";
 import { prisma } from "../../src/lib/db";
 import { claimDueItems, reconcileOrphanExecutions, recoverWorkerState, advanceMissedRuns } from "../../worker/scheduler";
-import { runArchiveOnce } from "../../worker/archive";
+import { runArchiveOnce, purgeArchivedRows } from "../../worker/archive";
+import { isWorkerReady } from "../../src/lib/worker-readiness";
 import { runTaskNow, cancelPendingExecutions } from "../../src/modules/task/service";
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
@@ -78,4 +79,29 @@ it("explicit pending cancellation does not touch running executions", async () =
   expect(await cancelPendingExecutions(tenantId, task.id)).toBe(1);
   expect((await prisma.taskExecution.findUniqueOrThrow({ where: { id: pending.id } })).status).toBe("skipped");
   expect((await prisma.taskExecution.findUniqueOrThrow({ where: { id: running.id } })).status).toBe("running");
+});
+
+it("only reports ready when a recent active worker exists", async () => {
+  const now = new Date(Date.now() + 3600000);
+  const instanceId = `readiness-${Date.now()}`;
+  await prisma.workerLease.create({ data: { instanceId, status: "active", lastHeartbeatAt: new Date(now.getTime() - 3600000) } });
+  try {
+    expect(await isWorkerReady(now)).toBe(false);
+    await prisma.workerLease.update({ where: { instanceId }, data: { lastHeartbeatAt: now } });
+    expect(await isWorkerReady(now)).toBe(true);
+    await prisma.workerLease.update({ where: { instanceId }, data: { status: "stalled" } });
+    expect(await isWorkerReady(now)).toBe(false);
+  } finally { await prisma.workerLease.delete({ where: { instanceId } }); }
+});
+it("purges archive history beyond its explicit final retention window", async () => {
+  const { task } = await setup();
+  const old = new Date(Date.now() - 4000 * 86400000);
+  const run = await prisma.taskExecution.create({ data: {
+    taskId: task.id, idempotencyKey: `purge-${task.id}`, scheduledAt: old, attempt: 1,
+    trigger: "manual", status: "succeeded", createdAt: old,
+  } });
+  await runArchiveOnce();
+  await purgeArchivedRows();
+  const rows = await prisma.$queryRawUnsafe<Array<{ n: bigint }>>("SELECT COUNT(*) AS n FROM task_execution_archive WHERE id = ?", run.id);
+  expect(Number(rows[0]?.n)).toBe(0);
 });
