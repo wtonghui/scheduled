@@ -16,6 +16,22 @@ afterEach(async () => {
 });
 
 describe("retry and edit recovery", () => {
+  it("records shutdown during an external request as interrupted without a business retry", async () => {
+    const tenantId = await setup();
+    const task = await createTestTask(tenantId);
+    const controller = new AbortController();
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    registerExecutor("noop", async ({ signal }) => new Promise((_resolve, reject) => {
+      started(); signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+    }));
+    const run = runTaskWithScheduledAt({ id: task.id, taskType: "noop", payload: {}, payloadSecrets: null,
+      timeoutMs: 5000, maxAttempts: 3, tenantId, taskName: task.name, recipients: [], notifyOn: [], webhookUrl: null, webhookSecret: null,
+    }, new Date(), "scheduled", { externalSignal: controller.signal });
+    await ready; controller.abort();
+    expect((await run).status).toBe("interrupted");
+    expect(await prisma.taskExecution.count({ where: { taskId: task.id } })).toBe(1);
+  });
   it("retains a durable next attempt when shutdown interrupts backoff", async () => {
     const tenantId = await setup();
     const task = await createTestTask(tenantId);
