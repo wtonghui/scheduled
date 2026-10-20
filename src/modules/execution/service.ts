@@ -96,6 +96,9 @@ async function createExecution(
 ) {
   try {
     return await prisma.$transaction(async (tx) => {
+    // Lock the parent before inserting the FK child. Concurrent inserts would
+    // otherwise both hold shared FK locks and deadlock upgrading quota writes.
+    await tx.$queryRaw`SELECT id FROM task WHERE id = ${taskId} FOR UPDATE`;
     const created = await tx.taskExecution.create({
       data: {
         taskId,
