@@ -102,14 +102,22 @@ export function nextRunAt(
   expression: string,
   from = new Date(),
   timezone = DEFAULT_TIMEZONE,
+  opts?: { inclusiveFrom?: boolean },
 ): Date | null {
   try {
+    /**
+     * cron-parser 与 croner 的 next() 对 currentDate 均为排他（恰为命中点时返回下一点）。
+     * inclusiveFrom 用于 startsAt 首跑语义（startsAt > now 起算时应包含 startsAt 自身）：
+     * 把搜索起点前移 1ms，使相等毫秒的命中点重新可见。后续触发（from=now）与
+     * 迭代/节假日顺延必须保持排他，否则 worker 端到点比较 <= 会造成重复执行。
+     */
+    const ref = opts?.inclusiveFrom ? new Date(from.getTime() - 1) : from;
     if (expression.trim().split(/\s+/).length === 7) {
       // croner 原生支持年份字段：高频 + 远年（如每秒跑的 2099 年任务）也能直接定位，
       // 逐次 next() 迭代的朴素实现在此会爆炸，故不复用 cron-parser 路径
-      return new Cron(expression.trim(), { timezone }).nextRun(from) ?? null;
+      return new Cron(expression.trim(), { timezone }).nextRun(ref) ?? null;
     }
-    const parsed = parseCron(expression, from, timezone);
+    const parsed = parseCron(expression, ref, timezone);
     if (!parsed.hasNext()) {
       return null;
     }
@@ -137,9 +145,10 @@ export function computeNextRun(
   input: ScheduleInput,
   from = new Date(),
   timezone = DEFAULT_TIMEZONE,
+  opts?: { inclusiveFrom?: boolean },
 ): Date | null {
   if (typeof input.cron === "string") {
-    return nextRunAt(input.cron, from, timezone);
+    return nextRunAt(input.cron, from, timezone, opts);
   }
   if (typeof input.scheduleIntervalSeconds === "number") {
     return new Date(from.getTime() + input.scheduleIntervalSeconds * 1000);

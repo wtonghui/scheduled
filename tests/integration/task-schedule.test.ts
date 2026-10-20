@@ -667,6 +667,21 @@ describe("startsAt + holidays (integration)", () => {
     expect((view.nextRunAt as Date).getTime()).toBeGreaterThanOrEqual(new Date(startsAt).getTime());
   });
 
+  it("cron + startsAt 恰为命中点 → 首跑即 startsAt（包含端点，不跳过）", async () => {
+    // startsAt 对齐到未来整分钟（"* * * * *" 的命中点：每分钟第 0 秒）
+    const startsAt = new Date(Date.now() + 3_600_000);
+    startsAt.setSeconds(0, 0);
+    const view = await taskService.create(tenantId, ownerTokenId, {
+      name: "starts-boundary",
+      cron: "* * * * *",
+      startsAt: startsAt.toISOString(),
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    expect((view.nextRunAt as Date).toISOString()).toBe(startsAt.toISOString());
+  });
+
   it("startsAt + runAt → 400; past startsAt → accepted, next-run computed from now", async () => {
     await expect(
       taskService.create(tenantId, ownerTokenId, {

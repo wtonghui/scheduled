@@ -79,6 +79,20 @@ describe("computeUpcomingRuns", () => {
     expect(runs[0]?.scheduledAt.toISOString()).toBe("2026-09-16T01:00:00.000Z");
   });
 
+  it("startsAt 恰为命中点时包含端点（首跑即 startsAt，不再跳到下一点）", async () => {
+    const { runs } = await computeUpcomingRuns(
+      {
+        ...BASE,
+        cron: "0 9 * * *",
+        startsAt: new Date("2026-09-16T09:00:00.000+08:00"), // 01:00Z 恰是每日命中点
+      },
+      { from: new Date("2026-09-14T08:00:00.000+08:00"), count: 2, isHolidayFn: workday },
+    );
+    expect(runs[0]?.scheduledAt.toISOString()).toBe("2026-09-16T01:00:00.000Z");
+    // 后续迭代回到排他游标：第二个 run 是 startsAt 的下一个命中点
+    expect(runs[1]?.scheduledAt.toISOString()).toBe("2026-09-17T01:00:00.000Z");
+  });
+
   it("stops at endsAt without emitting past-window runs", async () => {
     const { runs, stopped } = await computeUpcomingRuns(
       {

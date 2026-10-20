@@ -79,6 +79,27 @@ describe("nextRunAt", () => {
   it("returns null for impossible date with year", () => {
     expect(nextRunAt("0 0 0 30 2 * 2027", from)).toBeNull();
   });
+
+  it("from 恰为命中点时默认排他，inclusiveFrom 则包含", () => {
+    // 表达式命中每月 1、21 日的上海 16:18；from=08-21 08:18Z 为命中点
+    // 默认排他 → 跳到下一点（09-01）；inclusiveFrom → 保留本点（startsAt 首跑语义）
+    const hit = new Date("2026-08-21T08:18:00.000Z");
+    expect(nextRunAt("18 16 1,21 * *", hit)?.toISOString()).toBe("2026-09-01T08:18:00.000Z");
+    expect(
+      nextRunAt("18 16 1,21 * *", hit, "Asia/Shanghai", { inclusiveFrom: true })?.toISOString(),
+    ).toBe("2026-08-21T08:18:00.000Z");
+  });
+
+  it("inclusiveFrom 对 7 段（croner）同样包含命中点", () => {
+    expect(
+      nextRunAt("0 18 8 * * * *", new Date("2026-08-20T08:18:00.000Z"), "UTC", {
+        inclusiveFrom: true,
+      })?.toISOString(),
+    ).toBe("2026-08-20T08:18:00.000Z");
+    expect(
+      nextRunAt("0 18 8 * * * *", new Date("2026-08-20T08:18:00.000Z"), "UTC")?.toISOString(),
+    ).toBe("2026-08-21T08:18:00.000Z");
+  });
 });
 
 describe("isValidSchedule", () => {

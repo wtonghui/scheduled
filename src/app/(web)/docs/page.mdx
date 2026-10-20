@@ -395,7 +395,7 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 | `runAt` | string | 三选一 | 一次性时刻（ISO）；允许过去时刻（worker 到点即领跑完自动停用）；跑完自动停用 |
 | `timezone` | string | 否 | IANA 时区，默认 `Asia/Shanghai`；仅 cron/runAt 有效 |
 | `retryDelayMs` | int | 否 | 重试等待基线 0–3_600_000ms；空=默认退避 |
-| `startsAt` | string | 否 | 重复调度开始时刻（允许过去，`nextRunAt` 仍从 now 起算）；与 `runAt` 互斥 |
+| `startsAt` | string | 否 | 重复调度开始时刻（允许过去，`nextRunAt` 仍从 now 起算）；与 `runAt` 互斥；`startsAt` 恰为 cron 命中点时首跑即该时刻（包含端点） |
 | `skipHolidays` | boolean | 否 | 到点遇假日是否跳过/顺延，默认 `false` |
 | `holidayPolicy` | string | 否 | `drop`（默认）/ `postpone` |
 | `overlapPolicy` | string | 否 | `skip`（默认）/ `queue` / `run`；仅重复调度 |
@@ -787,7 +787,7 @@ curl http://localhost:3000/api/v1/tasks/cmt6yqpo50003m0vispoa9p9h/email-logs?pag
 - **一次性**：`runAt` 为 ISO 绝对时刻（允许过去时刻，worker 到点即领跑完自动停用），到点跑一次后自动停用；不可配 `endsAt` / `maxRuns` / `startsAt` 与非 `skip` 的 `overlapPolicy`；可配节假日（顺延/作废）。编辑时三者可互相转换（PATCH 只发新类型字段即可，`nextRunAt` 按新类型重算）。
 - **时区**：`timezone` 为 IANA 名（默认 `Asia/Shanghai`），仅 cron/runAt 有效；固定间隔带 `timezone` 直接 `400`。
 - **重试**：`maxAttempts` 为同次调度内**失败后的重试次数（不含初试）**，`0`=不重试，默认 `3`（最多执行 `1+3=4` 次）；`retryDelayMs` 为重试间隔基线（抖动退避×2，封顶取 30s 与基线较大者）；空=默认退避。
-- **开始时间**：`startsAt` 为 ISO 绝对时刻（允许过去，仅 cron/interval）；首跑从 `max(now, startsAt)` 起算（过去时刻不回拨计算基准）；与 `runAt` 互斥。
+- **开始时间**：`startsAt` 为 ISO 绝对时刻（允许过去，仅 cron/interval）；首跑从 `max(now, startsAt)` 起算（过去时刻不回拨计算基准），且**包含端点**——`startsAt` 恰为 cron 命中点时首跑即 `startsAt` 本身，不被跳过；第二次及以后从上次执行点之后起算（不含上一命中点，防重复执行）；与 `runAt` 互斥。
 - **节假日**：`skipHolidays=true` 时查日历；`drop`（默认）当次作废取下一非假日点，`postpone` 顺延到下一工作日同墙钟时刻。API 不可达按工作日处理（fail-open）。
 - **重叠策略**（`overlapPolicy`，仅重复调度）：`skip`（默认）跳过 / `queue` 排队 / `run` 允许并行。
 - **结束规则**（`endsAt` / `maxRuns`，仅重复调度，可共存）：谁先到谁停。

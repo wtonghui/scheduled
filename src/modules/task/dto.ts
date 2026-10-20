@@ -61,7 +61,8 @@ export const MaxRunsSchema = z.number().int().min(1).max(1_000_000);
 
 /**
  * 开始时刻：ISO 8601（允许偏移），允许过去（历史配置/补录；next_run_at 仍从
- * max(now, startsAt) 起算，计算口径不变）；仅 cron/interval 可配。
+ * max(now, startsAt) 起算，计算口径不变；startsAt 恰为命中点时首跑即该时刻，包含端点）；
+ * 仅 cron/interval 可配。
  */
 export const StartsAtSchema = z
   .string()

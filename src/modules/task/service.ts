@@ -146,6 +146,9 @@ export interface TaskView {
  * cron → 从 max(now, startsAt) 起算第一个命中点；
  * interval → startsAt 在未来则首跑即 startsAt，否则 now+N（顺延）。
  * 预览接口复用同一函数（导出去），保证“预览的时间”和“实际跑的时间”同一口径。
+ * startsAt 起算时「包含端点」：startsAt 恰为命中点就立即执行（cron-parser/croner
+ * 的 next() 均排他，由 computeNextRun 前移 1ms 实现）；now 起算的后续触发保持
+ * 排他（worker 比较 <= 依赖其不重复）。
  */
 export function resolveFirstRun(
   schedule: { cron?: string | null; scheduleIntervalSeconds?: number | null },
@@ -153,14 +156,15 @@ export function resolveFirstRun(
   timezone: string,
   now: Date,
 ): Date | null {
-  const ref = startsAt && startsAt.getTime() > now.getTime() ? startsAt : now;
+  const fromStartsAt = !!startsAt && startsAt.getTime() > now.getTime();
+  const ref = fromStartsAt ? startsAt : now;
   if (typeof schedule.scheduleIntervalSeconds === "number") {
-    if (startsAt && startsAt.getTime() > now.getTime()) {
+    if (fromStartsAt) {
       return startsAt;
     }
     return new Date(now.getTime() + schedule.scheduleIntervalSeconds * 1000);
   }
-  return computeNextRun(schedule, ref, timezone);
+  return computeNextRun(schedule, ref, timezone, fromStartsAt ? { inclusiveFrom: true } : undefined);
 }
 
 /** 单次预览行：计划时刻 + 是否被节假日调整过（drop 跳过中间 tick 只体现在时间差上）。 */
