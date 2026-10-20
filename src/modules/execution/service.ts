@@ -66,7 +66,7 @@ export interface RunTaskDefinition {
 
 export interface RunOutcome {
   executionId: string;
-  status: "succeeded" | "failed" | "timeout" | "dead";
+  status: "succeeded" | "failed" | "timeout" | "dead" | "interrupted";
 }
 
 /**
@@ -425,7 +425,7 @@ async function readCurrentOutcome(
     .findUnique({ where: { id: executionId } })
     .catch(() => null);
   const status = current?.status;
-  if (status === "succeeded" || status === "failed" || status === "dead" || status === "timeout") {
+  if (status === "succeeded" || status === "failed" || status === "dead" || status === "timeout" || status === "interrupted") {
     return { executionId, status };
   }
   logger.warn(
@@ -475,7 +475,7 @@ export async function runTaskWithScheduledAt(
       execution.status === "succeeded" ||
       execution.status === "failed" ||
       execution.status === "dead" ||
-      execution.status === "timeout"
+      execution.status === "timeout" || execution.status === "interrupted"
     ) {
       // 幂等命中：复用既有终态（并发重复领取场景）
       return { executionId: execution.id, status: execution.status } as RunOutcome;
@@ -503,7 +503,7 @@ export async function runTaskWithScheduledAt(
     if (began === 0) {
       const current = await prisma.taskExecution.findUnique({ where: { id: execution.id } });
       const st = current?.status;
-      if (st === "succeeded" || st === "failed" || st === "dead" || st === "timeout") {
+      if (st === "succeeded" || st === "failed" || st === "dead" || st === "timeout" || st === "interrupted") {
         logger.warn(
           { execution_id: execution.id, status: st },
           "execution closed before start; respecting existing verdict",

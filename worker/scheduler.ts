@@ -932,9 +932,9 @@ export async function reconcileOrphanExecutions(): Promise<number> {
     //（emailExpected/webhookExpected=false，不写 outbox）；失败信号由下一次正常
     // tick 的真实终态兜底。notify_snapshot 是开跑时刻的审计快照，此处不动。
     const updated = await prisma.taskExecution.updateMany({
-      where: { id: row.id, status: "running" },
+      where: { id: row.id, status: "running", hardDeadlineAt: row.hardDeadlineAt ? new Date(row.hardDeadlineAt) : null },
       data: {
-        status: "failed",
+        status: "interrupted",
         finishedAt: new Date(),
         durationMs: Number.isFinite(startedMs) ? Date.now() - startedMs : null,
         error: { class: "orphan", message: errorMessage },

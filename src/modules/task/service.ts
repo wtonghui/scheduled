@@ -1107,13 +1107,17 @@ const RUN_NOW_DEDUP_MS = 10_000;
 
 /** run-now：创建一次 manual 执行（绕过调度立即入队）。 */
 export async function runTaskNow(tenantId: string, taskId: string) {
-  const task = await getTaskByTenant(tenantId, taskId);
-  if (!task) {
+  return prisma.$transaction(async (tx) => {
+  // Serialize read-and-create with other manual clicks and the delete guard.
+  const locked = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+    "SELECT id FROM task WHERE id = ? AND tenant_id = ? FOR UPDATE", taskId, tenantId,
+  );
+  if (locked.length === 0) {
     throw new AppError(404, "NOT_FOUND", "task not found");
   }
   // 去重：已有 pending（还没开跑，重复点单毫无意义）→ 直接复用，不限龄；
   // 已在跑且是 N 秒内建的（双击/重试）→ 复用；跑了很久的在途 + 新点击 → 视为刻意并跑，建新行。
-  const recent = await prisma.taskExecution.findFirst({
+  const recent = await tx.taskExecution.findFirst({
     where: {
       taskId,
       trigger: "manual",
@@ -1134,7 +1138,7 @@ export async function runTaskNow(tenantId: string, taskId: string) {
   const now = new Date();
   const idempotencyKey = `${taskId}:${now.toISOString()}`;
   try {
-    const execution = await prisma.taskExecution.create({
+    const execution = await tx.taskExecution.create({
       data: {
         taskId,
         idempotencyKey,
@@ -1148,7 +1152,7 @@ export async function runTaskNow(tenantId: string, taskId: string) {
   } catch (error) {
     // 同一毫秒重复触发 → 幂等返回既有执行
     if ((error as { code?: string }).code === "P2002") {
-      const existing = await prisma.taskExecution.findUnique({
+      const existing = await tx.taskExecution.findUnique({
         where: { idempotencyKey },
       });
       if (existing) {
@@ -1157,6 +1161,7 @@ export async function runTaskNow(tenantId: string, taskId: string) {
     }
     throw error;
   }
+  });
 }
 
 /**

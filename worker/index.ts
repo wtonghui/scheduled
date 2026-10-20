@@ -14,6 +14,8 @@ import { registerDefaultExecutors } from "../src/modules/execution/register";
 import { runArchiveOnce } from "./archive";
 import { runEmailRelayOnce } from "./relay";
 import { createRunner } from "./runner";
+import { startMetricsServer } from "./metrics-server";
+import type { Server } from "node:http";
 import {
   advanceMissedRuns,
   claimDueItems,
@@ -46,6 +48,7 @@ const runner = createRunner(config.WORKER_MAX_CONCURRENCY, {
   abortSignal: shutdownController.signal,
 });
 let shuttingDown = false;
+let metricsServer: Server | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let renewTimer: ReturnType<typeof setInterval> | null = null;
 let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
@@ -230,6 +233,7 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
     return;
   }
   shuttingDown = true;
+  metricsServer?.close();
   logger.info({ signal }, "worker draining");
   // 排空期间保持心跳/续租/维护循环：在途任务存活证据（租约+执行行期限）不因关机掐断，
   // 其他实例的对账不会把"正在优雅排空的活任务"误判成孤儿（若超宽限则走 abort → 真实终态）
@@ -293,6 +297,7 @@ process.on("unhandledRejection", (reason) => {
 });
 
 async function main(): Promise<void> {
+  metricsServer = await startMetricsServer(config.WORKER_METRICS_PORT, config.WORKER_METRICS_HOST);
   logger.info(
     { workerId, pollMs: INTERVAL_MS, concurrency: config.WORKER_MAX_CONCURRENCY },
     "worker starting",

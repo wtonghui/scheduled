@@ -49,6 +49,8 @@ const EnvSchema = z.object({
   WORKER_LEASE_SECONDS: z.coerce.number().int().min(5).default(60),
   WORKER_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(8),
   WORKER_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(50),
+  WORKER_METRICS_PORT: z.coerce.number().int().min(1).max(65535).default(9464),
+  WORKER_METRICS_HOST: z.string().default("127.0.0.1"),
   SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).default(10000),
 
   // 对账硬期限余量：执行行 hard_deadline_at = 开跑 + maxExecutionLifetimeMs + 本余量。
