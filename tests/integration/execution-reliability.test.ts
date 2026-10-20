@@ -1,13 +1,57 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "../../src/lib/db";
 import { registerExecutor } from "../../src/modules/execution/registry";
 import { runTaskWithScheduledAt } from "../../src/modules/execution/service";
 import { claimDueItems } from "../../worker/scheduler";
+import { classifyError } from "../../src/lib/retry";
+import { HttpError } from "../../src/lib/errors";
+import { encryptJson } from "../../src/lib/crypto";
+import * as taskService from "../../src/modules/task/service";
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
 const tenants: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const id of tenants.splice(0)) await cleanupTenant(id);
+});
+
+describe("retry and edit recovery", () => {
+  it("retains a durable next attempt when shutdown interrupts backoff", async () => {
+    const tenantId = await setup();
+    const task = await createTestTask(tenantId);
+    vi.spyOn(Math, "random").mockReturnValue(0.99);
+    registerExecutor("noop", async () => { throw new HttpError(503, "temporarily unavailable"); });
+    const controller = new AbortController();
+    const run = runTaskWithScheduledAt({
+      id: task.id, taskType: "noop", payload: {}, payloadSecrets: null,
+      timeoutMs: 1000, maxAttempts: 2, retryDelayMs: 1000,
+      tenantId, taskName: task.name, recipients: [], notifyOn: [], webhookUrl: null, webhookSecret: null,
+    }, new Date(), "scheduled", { externalSignal: controller.signal }).catch((e) => e);
+    let failed = false;
+    for (let n = 0; n < 100; n += 1) {
+      failed = (await prisma.taskExecution.count({ where: { taskId: task.id, status: "failed" } })) > 0;
+      if (failed) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    controller.abort();
+    await run;
+    const pending = await prisma.taskExecution.findFirst({ where: { taskId: task.id, attempt: 2 } });
+    expect(failed).toBe(true);
+    expect(pending?.status).toBe("pending");
+    expect(pending?.nextAttemptAt).toBeInstanceOf(Date);
+  });
+
+  it("classifies fetch TypeError with a nested network cause as retryable", () => {
+    expect(classifyError(new TypeError("fetch failed", { cause: Object.assign(new Error("connection reset"), { code: "ECONNRESET" }) }))).toBe("retryable");
+  });
+
+  it("preserves the existing request secrets when PATCH repeats the task type", async () => {
+    const tenantId = await setup();
+    const task = await createTestTask(tenantId, { taskType: "http", payload: { url: "http://127.0.0.1:3333", method: "POST" } });
+    await prisma.task.update({ where: { id: task.id }, data: { payloadSecrets: encryptJson({ headers: { test: "retained" }, body: "retained" }) } });
+    const updated = await taskService.update(tenantId, task.id, { version: task.version, taskType: "http", name: "renamed" });
+    expect(updated.payload).toMatchObject({ headers: { test: "retained" }, body: "retained" });
+  });
 });
 async function setup() {
   const tenant = await createTestTenant("reliability");
