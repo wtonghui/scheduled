@@ -59,14 +59,6 @@ function startServer(): Promise<string> {
           }, 3000);
           return;
         }
-        if (req.url?.startsWith("/sse")) {
-          // text/event-stream：分多个 chunk 逐步推送（模拟 LLM agent 流式输出）
-          res.writeHead(200, { "content-type": "text/event-stream" });
-          res.write('data: {"step":1}\n\n');
-          setTimeout(() => res.write('data: {"step":2}\n\n'), 10);
-          setTimeout(() => res.end("data: [DONE]\n\n"), 20);
-          return;
-        }
         res.writeHead(418);
         res.end();
       });
@@ -346,24 +338,6 @@ describe("worker execution", () => {
     const row = await prisma.taskExecution.findUnique({ where: { id: stolen.id } });
     expect(row?.status).toBe("running");
     expect(row?.hardDeadlineAt).toBeNull();
-  });
-
-  it("streaming (SSE) task succeeds and enqueues the email only after the stream is fully consumed", async () => {
-    const task = await createTestTask(tenantId, { taskType: "noop" });
-    const outcome = await runTaskWithScheduledAt(
-      taskFor(
-        task.id,
-        { url: `${baseUrl}/sse` },
-        { tenantId, recipients: ["e2e-stream@example.com"], notifyOn: ["succeeded"] },
-      ),
-      new Date(),
-      "scheduled",
-    );
-    expect(outcome.status).toBe("succeeded");
-    // 流完整消费完毕后终态才写入 → email outbox 随之落单（run_id 关联执行）
-    const email = await prisma.emailLog.findFirst({ where: { runId: outcome.executionId } });
-    expect(email).not.toBeNull();
-    expect(email?.status).toBe("pending");
   });
 
   it("runner.submit returns immediately while a long task still runs (scheduler decoupled)", async () => {

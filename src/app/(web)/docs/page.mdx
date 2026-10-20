@@ -418,8 +418,6 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 
 <Note>
 
-**流式响应日志（自动识别）**：响应 `content-type` 为 `text/event-stream`（SSE）或含 `ndjson`/`jsonl`/`stream+json` 时，worker 逐 event/行记录日志；流式任务的 `timeoutMs` 为空闲超时（收到数据即续命）。
-
 **任务执行请求签名**：配了 `TASK_CALLBACK_SIGN_SECRET` 时，http 任务请求自动附带 `X-Scheduled-Signature` / `X-Execution-Id` / `X-Trigger-Type` 三头；未配密钥则原样发出。
 
 </Note>

@@ -35,14 +35,9 @@ export function createPool(concurrency: number): Pool {
 /**
  * 在 `ms` 毫秒内完成则返回结果，否则 abort 并抛 TimeoutError；可选外部信号强制中止（如进程关停）。
  * fn 收到的 AbortSignal 已达线到 fetch(signal)/其他可取消源。
- *
- * fn 可接收第二个参数 `onProgress`：在取得进展时调用（如流式响应收到一个 chunk），
- * 会**重置空闲计时器**——此时语义变为「连续 ms 无进展才超时」，长流不再被总时长误杀。
- * 不调用 onProgress 时语义不变（从启动起 ms 后超时）。
- * `externalSignal`：中止时立即 abort 内部 controller 并以通用错误 reject（如 worker 优雅关停超时的强杀）。
  */
 export async function withTimeout<T>(
-  fn: (signal: AbortSignal, onProgress?: () => void) => Promise<T>,
+  fn: (signal: AbortSignal) => Promise<T>,
   ms: number,
   externalSignal?: AbortSignal,
 ): Promise<T> {
@@ -62,17 +57,10 @@ export async function withTimeout<T>(
       externalSignal?.removeEventListener("abort", onExternalAbort);
     };
 
-    const arm = (): void => {
-      if (timer) {
-        clearTimeout(timer);
-      }
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new TimeoutError(`timed out after ${ms}ms`));
-      }, ms);
-    };
-
-    const onProgress = (): void => arm();
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new TimeoutError(`timed out after ${ms}ms`));
+    }, ms);
 
     const onExternalAbort = (): void => {
       controller.abort();
@@ -87,8 +75,7 @@ export async function withTimeout<T>(
       externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
-    arm();
-    fn(controller.signal, onProgress).then(
+    fn(controller.signal).then(
       (value) => {
         cleanup();
         resolve(value);
