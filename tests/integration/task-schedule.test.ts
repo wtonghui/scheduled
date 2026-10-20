@@ -50,16 +50,17 @@ describe("task schedule extensions (integration)", () => {
     expect(view.retryDelayMs).toBeNull();
   });
 
-  it("rejects past runAt → 400", async () => {
-    await expect(
-      taskService.create(tenantId, ownerTokenId, {
-        name: "once-past",
-        runAt: new Date(Date.now() - 1_000).toISOString(),
-        taskType: "noop",
-        payload: {},
-        recipients: ["ops@example.com"],
-      }),
-    ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
+  it("accepts past runAt → stored with nextRunAt == runAt, enabled (worker settles run_once_done)", async () => {
+    const view = await taskService.create(tenantId, ownerTokenId, {
+      name: "once-past",
+      runAt: new Date(Date.now() - 1_000).toISOString(),
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    expect(view.enabled).toBe(true);
+    expect(view.disabledReason).toBeNull();
+    expect(view.nextRunAt?.getTime()).toBe(view.runAt?.getTime());
   });
 
   it("rejects cron+runAt together → 400", async () => {
@@ -398,17 +399,35 @@ describe("end rules + overlap policy (integration)", () => {
     });
   }
 
-  it("rejects endsAt before the first run → 400", async () => {
-    await expect(
-      taskService.create(tenantId, ownerTokenId, {
-        name: "ends-too-early",
-        cron: "0 9 1 1 *",
-        endsAt: new Date(Date.now() + 3_600_000).toISOString(),
-        taskType: "noop",
-        payload: {},
-        recipients: ["ops@example.com"],
-      }),
-    ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
+  it("endsAt before the first run → stored disabled with ends_at (no 400)", async () => {
+    const endsAt = new Date(Date.now() + 3_600_000).toISOString();
+    const view = await taskService.create(tenantId, ownerTokenId, {
+      name: "ends-too-early",
+      cron: "0 9 1 1 *",
+      endsAt,
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    expect(view.enabled).toBe(false);
+    expect(view.disabledReason).toBe("ends_at");
+    expect(view.disabledBy).toBe(ownerTokenId);
+    expect(view.nextRunAt).toBeNull();
+    expect(view.endsAt?.toISOString()).toBe(endsAt);
+  });
+
+  it("past endsAt on create → same ends_at settle", async () => {
+    const view = await taskService.create(tenantId, ownerTokenId, {
+      name: "ends-past",
+      cron: "0 9 * * *",
+      endsAt: new Date(Date.now() - 86_400_000).toISOString(),
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    expect(view.enabled).toBe(false);
+    expect(view.disabledReason).toBe("ends_at");
+    expect(view.nextRunAt).toBeNull();
   });
 
   it("rejects end rules on run-once tasks → 400", async () => {
@@ -648,7 +667,7 @@ describe("startsAt + holidays (integration)", () => {
     expect((view.nextRunAt as Date).getTime()).toBeGreaterThanOrEqual(new Date(startsAt).getTime());
   });
 
-  it("startsAt + runAt → 400; past startsAt → 400", async () => {
+  it("startsAt + runAt → 400; past startsAt → accepted, next-run computed from now", async () => {
     await expect(
       taskService.create(tenantId, ownerTokenId, {
         name: "starts-once",
@@ -659,16 +678,17 @@ describe("startsAt + holidays (integration)", () => {
         recipients: ["ops@example.com"],
       }),
     ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
-    await expect(
-      taskService.create(tenantId, ownerTokenId, {
-        name: "starts-past",
-        cron: "* * * * *",
-        startsAt: new Date(Date.now() - 1_000).toISOString(),
-        taskType: "noop",
-        payload: {},
-        recipients: ["ops@example.com"],
-      }),
-    ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
+    const view = await taskService.create(tenantId, ownerTokenId, {
+      name: "starts-past",
+      cron: "* * * * *",
+      startsAt: new Date(Date.now() - 1_000).toISOString(),
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    // 计算口径不变：从 max(now, startsAt) 起算，历史 startsAt 不回拨基准
+    expect(view.enabled).toBe(true);
+    expect((view.nextRunAt as Date).getTime()).toBeGreaterThan(Date.now() - 1_000);
   });
 
   it("clearing startsAt resumes immediate scheduling", async () => {

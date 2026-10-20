@@ -392,14 +392,14 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 | `name` | string | 是 | 任务名称，≤191 字符 |
 | `cron` | string | 三选一 | 5/6/7 段 cron；按 `timezone` 解析 |
 | `scheduleIntervalSeconds` | int | 三选一 | 固定间隔，≥1 秒；顺延语义 |
-| `runAt` | string | 三选一 | 一次性时刻（ISO），须未来时间；跑完自动停用 |
+| `runAt` | string | 三选一 | 一次性时刻（ISO）；允许过去时刻（worker 到点即领跑完自动停用）；跑完自动停用 |
 | `timezone` | string | 否 | IANA 时区，默认 `Asia/Shanghai`；仅 cron/runAt 有效 |
 | `retryDelayMs` | int | 否 | 重试等待基线 0–3_600_000ms；空=默认退避 |
-| `startsAt` | string | 否 | 重复调度开始时刻（须未来）；与 `runAt` 互斥 |
+| `startsAt` | string | 否 | 重复调度开始时刻（允许过去，`nextRunAt` 仍从 now 起算）；与 `runAt` 互斥 |
 | `skipHolidays` | boolean | 否 | 到点遇假日是否跳过/顺延，默认 `false` |
 | `holidayPolicy` | string | 否 | `drop`（默认）/ `postpone` |
 | `overlapPolicy` | string | 否 | `skip`（默认）/ `queue` / `run`；仅重复调度 |
-| `endsAt` | string | 否 | 重复调度截止时刻（须未来） |
+| `endsAt` | string | 否 | 重复调度截止时刻（允许过去；首跑已超窗时直接落库为停用态 `ends_at`） |
 | `maxRuns` | int | 否 | 重复调度总次数上限（≥1） |
 | `taskType` | string | 否 | `http` / `noop`，默认 `http` |
 | `payload` | object | http 时必填 | 执行负载，字段见 [§4 数据模型](#data-models) |
@@ -571,7 +571,7 @@ curl -X POST http://localhost:3000/api/v1/tasks/cmt6yqpo50003m0vispoa9p9h/run-no
 |------|------|------|------|
 | `cron` | string | 三选一 | 5/6/7 段 cron |
 | `scheduleIntervalSeconds` | number | 三选一 | 固定间隔（秒，≥1，从 `from` 起算顺延） |
-| `runAt` | string | 三选一 | 一次性时刻（ISO 带偏移，必须未来；可配节假日，禁起止/配额） |
+| `runAt` | string | 三选一 | 一次性时刻（ISO 带偏移，允许过去时刻；可配节假日，禁起止/配额） |
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
@@ -613,7 +613,7 @@ curl -X POST http://localhost:3000/api/v1/tasks/preview-next-run \
 |------|------|--------------|
 | `endsAt` | 算出的下一次已超过任务截止时刻，之后不再跑 | claim 侧 `tick > endsAt` 不执行直接停用 |
 | `maxRuns` | 按 `consumedRuns` 配额已用尽，再跑一次即超 | claim 侧配额谓词；归档不影响计数，永不复活 |
-| `no-future-schedule` | 调度本身算不出未来时间 | 配置无可算调度（前置校验已拦，理论到不了）；或假日 `drop` 把候选全作废且无下一个调度点（366 天全假日的极端） |
+| `no-future-schedule` | 调度本身算不出未来时间 | 时刻已过 / cron 年份过期；或假日 `drop` 把候选全作废且无下一个调度点（366 天全假日的极端） |
 
 **失败**：`400` / `401` / `403`。
 
@@ -784,10 +784,10 @@ curl http://localhost:3000/api/v1/tasks/cmt6yqpo50003m0vispoa9p9h/email-logs?pag
 
 - **三选一**：`cron` / `scheduleIntervalSeconds` / `runAt` 必须恰好一个非空，否则 `400`。
 - **cron**：5 段 `分 时 日 月 周`、6 段（首位秒）或 7 段（Quartz 式 `秒 分 时 日 月 周 年`）；按 `timezone` 解析。
-- **一次性**：`runAt` 为 ISO 绝对时刻（须未来），到点跑一次后自动停用；不可配 `endsAt` / `maxRuns` / `startsAt` 与非 `skip` 的 `overlapPolicy`；可配节假日（顺延/作废）。编辑时三者可互相转换（PATCH 只发新类型字段即可，`nextRunAt` 按新类型重算）。
+- **一次性**：`runAt` 为 ISO 绝对时刻（允许过去时刻，worker 到点即领跑完自动停用），到点跑一次后自动停用；不可配 `endsAt` / `maxRuns` / `startsAt` 与非 `skip` 的 `overlapPolicy`；可配节假日（顺延/作废）。编辑时三者可互相转换（PATCH 只发新类型字段即可，`nextRunAt` 按新类型重算）。
 - **时区**：`timezone` 为 IANA 名（默认 `Asia/Shanghai`），仅 cron/runAt 有效；固定间隔带 `timezone` 直接 `400`。
 - **重试**：`maxAttempts` 为同次调度内总尝试次数（含初试）；`retryDelayMs` 为重试间隔基线（抖动退避×2，封顶取 30s 与基线较大者）；空=默认退避。
-- **开始时间**：`startsAt` 为 ISO 绝对时刻（须未来，仅 cron/interval）；首跑从此起算；与 `runAt` 互斥。
+- **开始时间**：`startsAt` 为 ISO 绝对时刻（允许过去，仅 cron/interval）；首跑从 `max(now, startsAt)` 起算（过去时刻不回拨计算基准）；与 `runAt` 互斥。
 - **节假日**：`skipHolidays=true` 时查日历；`drop`（默认）当次作废取下一非假日点，`postpone` 顺延到下一工作日同墙钟时刻。API 不可达按工作日处理（fail-open）。
 - **重叠策略**（`overlapPolicy`，仅重复调度）：`skip`（默认）跳过 / `queue` 排队 / `run` 允许并行。
 - **结束规则**（`endsAt` / `maxRuns`，仅重复调度，可共存）：谁先到谁停。
@@ -825,7 +825,7 @@ curl -X PATCH http://localhost:3000/api/v1/tasks/<task-id> \
   -d '{"resetConsumedRuns":true,"enabled":true,"version":3}'
 ```
 
-**重启用 fail-fast**：停用任务传 `enabled: true` 时，服务端用生效后值校验——配额仍用尽 / 截止已过 / 调度无未来运行直接 `400`，过了才重算 `nextRunAt` 并启用，不存在“启用成功、下轮又停用”的中间态。
+**重启用 fail-fast**：停用任务传 `enabled: true` 时，服务端用生效后值校验——**配额仍用尽**直接 `400`；**截止已过 / 调度无未来运行**则不再拒绝，而是直接以对应停用态落库（`disabledReason` = `ends_at` / `no_future_schedule`，即使用户同包传了 `enabled: true` 也不复活，先修配置再启用）。只有校验通过才重算 `nextRunAt` 并启用，不存在“启用成功、下轮又停用”的中间态。
 
 <h2 id="notification">7 · 结果通知</h2>
 

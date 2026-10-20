@@ -578,26 +578,34 @@ export async function create(
   const timezone = data.timezone ?? DEFAULT_TIMEZONE;
   const startsAt = data.startsAt ? new Date(data.startsAt) : null;
   const schedule = { cron: data.cron, scheduleIntervalSeconds: data.scheduleIntervalSeconds };
+  // next_run_at 计算口径不变：runAt 原样落库（过去时刻由 worker 到点即领、跑完
+  // 自动停 run_once_done，与重启用路径同语义）；重复调度从 max(now, startsAt) 起算。
   let nextRunAt = data.runAt
     ? new Date(data.runAt)
     : resolveFirstRun(schedule, startsAt, timezone, new Date());
-  if (!nextRunAt) {
-    throw new AppError(400, "VALIDATION", "schedule yields no future run");
-  }
-  if (data.endsAt && new Date(data.endsAt).getTime() <= nextRunAt.getTime()) {
-    throw new AppError(400, "VALIDATION", "endsAt is before the first scheduled run");
-  }
   if (data.skipHolidays && !isHolidayConfigured()) {
     throw new AppError(400, "VALIDATION", "holiday API not configured (HOLIDAY_API_URL/APP_KEY)");
   }
-  nextRunAt = await applyHolidayPolicy(nextRunAt, {
-    skipHolidays: data.skipHolidays,
-    holidayPolicy: data.holidayPolicy,
-    timezone,
-    schedule,
-  });
-  if (!nextRunAt) {
-    throw new AppError(400, "VALIDATION", "schedule yields no future run");
+  if (nextRunAt) {
+    nextRunAt = await applyHolidayPolicy(nextRunAt, {
+      skipHolidays: data.skipHolidays,
+      holidayPolicy: data.holidayPolicy,
+      timezone,
+      schedule,
+    });
+  }
+  // 时间校验放宽后的落库裁决（与 worker 自动停用同优先级：maxRuns(创建时账本恒 0) →
+  // endsAt → no_future_schedule）：调度算不出未来执行点，或首跑已超 endsAt 窗口，
+  // 不再 400，而是直接以停用态落库（写时定夺停用原因），避免产生僵尸启用任务。
+  let settleStop: "ends_at" | "no_future_schedule" | null = null;
+  if (nextRunAt) {
+    if (data.endsAt && new Date(data.endsAt).getTime() <= nextRunAt.getTime()) {
+      settleStop = "ends_at";
+      nextRunAt = null;
+    }
+  } else {
+    settleStop = data.endsAt ? "ends_at" : "no_future_schedule";
+    nextRunAt = null;
   }
 
   const row = await repoCreate(tenantId, ownerTokenId, {
@@ -616,7 +624,15 @@ export async function create(
     taskType: data.taskType,
     payload: publicPayload,
     payloadSecrets: secretBytes ? new Uint8Array(secretBytes) : null,
-    enabled: data.enabled,
+    // settle：无未来点/首跑已过窗 → 停用态落库（写时定夺停用原因，与手动停用同款写法）
+    enabled: settleStop ? false : data.enabled,
+    ...(settleStop
+      ? {
+          disabledReason: settleStop,
+          disabledAt: new Date(),
+          disabledBy: ownerTokenId,
+        }
+      : {}),
     maxAttempts: data.maxAttempts,
     timeoutMs: data.timeoutMs,
     recipients: data.recipients as Prisma.InputJsonValue,
@@ -710,6 +726,12 @@ export async function update(
   // 其余两类不得继承、隐式清空——否则旧 runAt 残留会因 runAt 优先导致 nextRunAt 沿用旧时刻。
   // 补丁里没有非空调度值 → 三元组整体沿用既有（其中显式 null 视为清除该字段）。
   let nextRunAt: Date | null | undefined;
+  /**
+   * 时间校验放宽后的落库裁决：本轮写入后调度无可用未来触发点（首跑超 endsAt 窗口 /
+   * 调度本身无未来点）时不再 400，而是以停用态落库（写时定夺停用原因，同 worker
+   * 自动停用语义）；判定与 create 同口径（endsAt 优先于 no_future_schedule）。
+   */
+  let settleStop: "ends_at" | "no_future_schedule" | null = null;
   const scheduleTouched = "cron" in data || "scheduleIntervalSeconds" in data || "runAt" in data;
   // 既有类型（DB 三选一不变式，必居其一）
   const existingKind: "runAt" | "cron" | "interval" | null = existing.runAt
@@ -822,8 +844,14 @@ export async function update(
         );
     const effEndsAt =
       data.endsAt !== undefined ? (data.endsAt ? new Date(data.endsAt) : null) : existing.endsAt;
+    // 时间校验放宽后的落库裁决（同 create：endsAt 优先于 no_future_schedule）：
+    // 首跑已超 endsAt 窗口 或 调度算不出未来执行点 → 落库停用态（写时定夺），不再 400。
     if (effEndsAt && nextRunAt && effEndsAt.getTime() <= nextRunAt.getTime()) {
-      throw new AppError(400, "VALIDATION", "endsAt is before the first scheduled run");
+      settleStop = "ends_at";
+      nextRunAt = null;
+    } else if (!nextRunAt && !effRunAt) {
+      settleStop = effEndsAt ? "ends_at" : "no_future_schedule";
+      nextRunAt = null;
     }
   }
   // 停用原因写时定夺：手动停用打 manual 戳；重启用清空（上次怎么停的不污染下一次）
@@ -876,9 +904,10 @@ export async function update(
         schedule: reSchedule,
       });
       if (!nextRunAt && !effRunAt) {
-        // 重复调度算不出下次（cron 年份过期等）：拒绝启用僵尸任务。
+        // 重复调度算不出下次（cron 年份过期等）：允许编辑，但落库为停用态（写时定夺），
         // runAt 单次除外——已过时刻按既有语义由 worker 到期即领。
-        throw new AppError(400, "VALIDATION", "schedule yields no future run");
+        // 该路径 policyTouched 必为 false（否则上面已算好 nextRunAt），endsAt 取既有值。
+        settleStop = settleStop ?? (existing.endsAt ? "ends_at" : "no_future_schedule");
       }
     }
     // 重启用 fail-fast：有问题的复活直接 400，不进“启用又立刻死”循环。
@@ -896,7 +925,8 @@ export async function update(
       );
     }
     if (postSwitchEndsAt && nextRunAt && postSwitchEndsAt.getTime() <= nextRunAt.getTime()) {
-      throw new AppError(400, "VALIDATION", "endsAt is before the first scheduled run");
+      settleStop = settleStop ?? "ends_at";
+      nextRunAt = null;
     }
     // 重启用清空停用原因三字段
     stopFields = { disabledReason: null, disabledAt: null, disabledBy: null };
@@ -904,6 +934,18 @@ export async function update(
     // 已启用任务显式传 enabled:true：调度变更由上面的 policyTouched 分支处理，
     // 这里只保证不残留停用戳（顺手修复历史脏数据）。
     stopFields = { disabledReason: null, disabledAt: null, disabledBy: null };
+  }
+  // settle 覆盖：本轮判定调度无可用未来触发点 → 覆盖 enabled/nextRunAt，
+  // 以停用态落库（写时定夺停用原因——用户同包传 enabled:true 也不复活，先修配置再启用；
+  // 显式 enabled:false 已落 manual 戳且同样停用，保留用户意图不覆盖）。
+  const enabledToStore = settleStop ? false : data.enabled;
+  if (settleStop && data.enabled !== false) {
+    nextRunAt = null;
+    stopFields = {
+      disabledReason: settleStop,
+      disabledAt: new Date(),
+      disabledBy: opts.actorTokenId ?? null,
+    };
   }
 
   const row = await updateTaskWithVersion(
@@ -949,7 +991,7 @@ export async function update(
       ...(secretsUpdate !== undefined && {
         payloadSecrets: secretsUpdate ? new Uint8Array(secretsUpdate) : null,
       }),
-      ...(data.enabled !== undefined && { enabled: data.enabled }),
+      ...(enabledToStore !== undefined && { enabled: enabledToStore }),
       ...(stopFields ?? {}),
       // 配额清零与其它写入同一语句（version 谓词），原子提交
       ...(resettingQuota && { consumedRuns: 0 }),

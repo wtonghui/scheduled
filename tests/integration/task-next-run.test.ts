@@ -157,17 +157,20 @@ describe("runAt with holidays (integration, stubbed calendar API)", () => {
     expect(created.upcoming?.scheduledAt?.toISOString()).toBe("2099-01-02T02:00:00.000Z");
   });
 
-  it("creates runAt+drop on a holiday is rejected", async () => {
-    await expect(
-      taskService.create(tenantId, ownerTokenId, {
-        name: "once-drop",
-        runAt: "2099-01-01T10:00:00.000+08:00",
-        skipHolidays: true,
-        holidayPolicy: "drop",
-        taskType: "noop",
-        payload: {},
-        recipients: ["ops@example.com"],
-      }),
-    ).rejects.toMatchObject({ status: 400 });
+  it("creates runAt+drop on a holiday → settled disabled (no_future_schedule), no 400", async () => {
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "once-drop",
+      runAt: "2099-01-01T10:00:00.000+08:00",
+      skipHolidays: true,
+      holidayPolicy: "drop",
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    expect(created.enabled).toBe(false);
+    expect(created.disabledReason).toBe("no_future_schedule");
+    expect(created.nextRunAt).toBeNull();
+    // 原始 runAt 保留（历史配置可见）
+    expect(created.runAt?.toISOString()).toBe("2099-01-01T02:00:00.000Z");
   });
 });

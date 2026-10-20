@@ -142,6 +142,50 @@ describe("task stop reason (integration)", () => {
     expect(row?.enabled).toBe(false);
     expect(row?.disabledReason).toBe("no_future_schedule");
   }, 15_000);
+
+  it("create with already-expired cron → write-time settle to no_future_schedule (no 400)", async () => {
+    const view = await taskService.create(tenantId, ownerTokenId, {
+      name: "create-nofuture-settle",
+      cron: "0 0 0 1 1 ? 2000",
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    expect(view.enabled).toBe(false);
+    expect(view.disabledReason).toBe("no_future_schedule");
+    expect(view.disabledAt).toBeInstanceOf(Date);
+    expect(view.disabledBy).toBe(ownerTokenId);
+    expect(view.nextRunAt).toBeNull();
+  });
+
+  it("same-patch past endsAt + enabled:true → settled ends_at (no revive)", async () => {
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "settle-overrides-enable",
+      cron: "*/5 * * * *",
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    const stopped = await taskService.update(tenantId, created.id, {
+      enabled: false,
+      version: created.version,
+    });
+    const settled = await taskService.update(
+      tenantId,
+      created.id,
+      {
+        endsAt: new Date(Date.now() - 60_000).toISOString(),
+        enabled: true,
+        version: stopped.version,
+      },
+      { actorTokenId: ownerTokenId },
+    );
+    // 调度无可用未来触发点 → 覆盖同包 enabled:true，落库停用态
+    expect(settled.enabled).toBe(false);
+    expect(settled.disabledReason).toBe("ends_at");
+    expect(settled.disabledBy).toBe(ownerTokenId);
+    expect(settled.nextRunAt).toBeNull();
+  });
 });
 
 describe("quota reset + re-enable fail-fast (integration)", () => {
@@ -231,9 +275,9 @@ describe("quota reset + re-enable fail-fast (integration)", () => {
     ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
   });
 
-  it("re-enable past endsAt → 400", async () => {
+  it("re-enable past endsAt → settled disabled (ends_at), no 400", async () => {
     const created = await taskService.create(tenantId, ownerTokenId, {
-      name: "enable-endsat-400",
+      name: "enable-endsat-past",
       cron: "*/5 * * * *",
       endsAt: new Date(Date.now() + 3_600_000).toISOString(),
       taskType: "noop",
@@ -246,22 +290,25 @@ describe("quota reset + re-enable fail-fast (integration)", () => {
       { enabled: false, version: created.version },
       { actorTokenId: ownerTokenId },
     );
-    // 截止调到过去 → 重启用必须 fail-fast（直连改 endsAt 不走 version，本轮 version 仍是停用后的）
+    // 截止调到过去 → 重启用不再 400：落库停用态 ends_at（写时定夺，不复活）
     await prisma.task.update({
       where: { id: created.id },
       data: { endsAt: new Date(Date.now() - 60_000) },
     });
-    await expect(
-      taskService.update(tenantId, created.id, {
-        enabled: true,
-        version: stoppedView.version,
-      }),
-    ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
+    const settled = await taskService.update(
+      tenantId,
+      created.id,
+      { enabled: true, version: stoppedView.version },
+      { actorTokenId: ownerTokenId },
+    );
+    expect(settled.enabled).toBe(false);
+    expect(settled.disabledReason).toBe("ends_at");
+    expect(settled.nextRunAt).toBeNull();
   });
 
-  it("re-enable expired cron → 400 (no future run)", async () => {
+  it("re-enable expired cron → settled disabled (no_future_schedule), no 400", async () => {
     const created = await taskService.create(tenantId, ownerTokenId, {
-      name: "enable-nofuture-400",
+      name: "enable-nofuture-settle",
       cron: "*/5 * * * *",
       taskType: "noop",
       payload: {},
@@ -275,9 +322,15 @@ describe("quota reset + re-enable fail-fast (integration)", () => {
       where: { id: created.id },
       data: { cron: "0 0 0 1 1 ? 2000" },
     });
-    await expect(
-      taskService.update(tenantId, created.id, { enabled: true, version: stopped.version }),
-    ).rejects.toMatchObject({ code: "VALIDATION", status: 400 });
+    const settled = await taskService.update(
+      tenantId,
+      created.id,
+      { enabled: true, version: stopped.version },
+      { actorTokenId: ownerTokenId },
+    );
+    expect(settled.enabled).toBe(false);
+    expect(settled.disabledReason).toBe("no_future_schedule");
+    expect(settled.nextRunAt).toBeNull();
   });
 
   it("concurrent revive with same version: exactly one wins", async () => {

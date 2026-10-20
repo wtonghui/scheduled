@@ -48,9 +48,9 @@ describe("CreateTaskSchema schedule fields", () => {
     expect(r.success).toBe(true);
   });
 
-  it("rejects past runAt", () => {
+  it("accepts past runAt (historical config; service settles next-run/disabled state)", () => {
     const r = CreateTaskSchema.safeParse({ ...baseCreate, runAt: "2000-01-01T09:00:00+08:00" });
-    expect(r.success).toBe(false);
+    expect(r.success).toBe(true);
   });
 
   it("rejects cron+runAt together", () => {
@@ -109,14 +109,14 @@ describe("CreateTaskSchema schedule fields", () => {
     ).toBe(false);
   });
 
-  it("rejects past endsAt and non-positive maxRuns", () => {
+  it("accepts past endsAt (service settles ends_at stop), rejects non-positive maxRuns", () => {
     expect(
       CreateTaskSchema.safeParse({
         ...baseCreate,
         cron: "* * * * *",
         endsAt: "2000-01-01T00:00:00Z",
       }).success,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       CreateTaskSchema.safeParse({ ...baseCreate, cron: "* * * * *", maxRuns: 0 }).success,
     ).toBe(false);
@@ -184,7 +184,7 @@ describe("UpdateTaskSchema schedule fields", () => {
     ).toBe(true);
   });
 
-  it("accepts startsAt-only (future), rejects past and runAt combo", () => {
+  it("accepts startsAt-only (past allowed, next-run still computed from now), rejects runAt combo", () => {
     expect(
       CreateTaskSchema.safeParse({
         ...baseCreate,
@@ -198,7 +198,7 @@ describe("UpdateTaskSchema schedule fields", () => {
         cron: "* * * * *",
         startsAt: "2000-01-01T00:00:00Z",
       }).success,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       CreateTaskSchema.safeParse({
         ...baseCreate,

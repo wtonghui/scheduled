@@ -26,14 +26,15 @@ export type HttpPayload = z.infer<typeof HttpPayloadSchema>;
 
 export const NotifyOnSchema = z.enum(["succeeded", "failed", "succeeded_with_results"]);
 
-/** 一次性时刻：ISO 8601（允许 `Z` 或 `+08:00` 偏移，绝对时刻），必须在未来。 */
+/**
+ * 一次性时刻：ISO 8601（允许 `Z` 或 `+08:00` 偏移，绝对时刻）。
+ * 允许过去时刻（历史配置/补录）：worker 对 past runAt 到点即领跑完一次自动停用；
+ * 无未来执行点时由 service 落库停用态（同 worker 自动停用语义）。
+ */
 export const RunAtSchema = z
   .string()
   .trim()
-  .datetime({ offset: true, message: "runAt must be an ISO 8601 datetime" })
-  .refine((v) => new Date(v).getTime() > Date.now(), {
-    message: "runAt must be in the future",
-  });
+  .datetime({ offset: true, message: "runAt must be an ISO 8601 datetime" });
 
 /** IANA 时区：仅 cron 调度有意义（挂钟解析用）。 */
 export const TimezoneSchema = z
@@ -49,26 +50,23 @@ export const RetryDelayMsSchema = z.number().int().min(0).max(3_600_000);
 /** 重叠策略：上次执行未结束又到下次时刻时跳过 / 排队 / 允许并行（默认跳过=今天行为）。 */
 export const OverlapPolicySchema = z.enum(["skip", "queue", "run"]);
 
-/** 截止时刻：ISO 8601 绝对时刻，必须在未来；仅重复调度可配。 */
+/** 截止时刻：ISO 8601 绝对时刻，允许过去（历史配置/补录；首跑已超窗时由 service 落库停用态）；仅重复调度可配。 */
 export const EndsAtSchema = z
   .string()
   .trim()
-  .datetime({ offset: true, message: "endsAt must be an ISO 8601 datetime" })
-  .refine((v) => new Date(v).getTime() > Date.now(), {
-    message: "endsAt must be in the future",
-  });
+  .datetime({ offset: true, message: "endsAt must be an ISO 8601 datetime" });
 
 /** 总次数上限：≥1，仅重复调度可配（调度触发计，run-now/重试/跳过不计）。 */
 export const MaxRunsSchema = z.number().int().min(1).max(1_000_000);
 
-/** 开始时刻：ISO 8601（允许偏移），必须在未来；仅 cron/interval 可配（重复任务未来才开跑）。 */
+/**
+ * 开始时刻：ISO 8601（允许偏移），允许过去（历史配置/补录；next_run_at 仍从
+ * max(now, startsAt) 起算，计算口径不变）；仅 cron/interval 可配。
+ */
 export const StartsAtSchema = z
   .string()
   .trim()
-  .datetime({ offset: true, message: "startsAt must be an ISO 8601 datetime" })
-  .refine((v) => new Date(v).getTime() > Date.now(), {
-    message: "startsAt must be in the future",
-  });
+  .datetime({ offset: true, message: "startsAt must be an ISO 8601 datetime" });
 
 /** 节假日策略：drop 作废 / postpone 顺延到下一工作日同墙钟时刻；仅 skipHolidays=true 时有效。 */
 export const HolidayPolicySchema = z.enum(["drop", "postpone"]);

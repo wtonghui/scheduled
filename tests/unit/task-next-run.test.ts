@@ -140,10 +140,10 @@ describe("previewSpecNextRuns runAt", () => {
     expect(out.stopped).toBe("no-future-schedule");
   });
 
-  it("past runAt is rejected like creation", async () => {
-    await expect(
-      previewSpecNextRuns({ runAt: "2020-01-01T10:00:00.000+08:00" }),
-    ).rejects.toMatchObject({ status: 400 });
+  it("past runAt preview resolves to stopped (no-future-schedule), no longer a 400", async () => {
+    const out = await previewSpecNextRuns({ runAt: "2020-01-01T10:00:00.000+08:00" });
+    expect(out.runs).toHaveLength(0);
+    expect(out.stopped).toBe("no-future-schedule");
   });
 
   it("runAt with end rules is rejected", async () => {

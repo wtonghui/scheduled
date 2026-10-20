@@ -72,12 +72,26 @@ describe("preview-next-run HTTP contract", () => {
     expect(data.stopped).toBe("no-future-schedule");
   });
 
+  it("returns 200 with stopped (no-future-schedule) for a past runAt preview", async () => {
+    const res = await previewPOST(
+      req(`${BASE}/tasks/preview-next-run`, {
+        token: readToken,
+        body: { runAt: new Date(Date.now() - 1000).toISOString() },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = await json(res);
+    const data = body.data as { runs: unknown[]; stopped: unknown };
+    expect(data.runs).toHaveLength(0);
+    expect(data.stopped).toBe("no-future-schedule");
+  });
+
   it("returns 400 for bad specs", async () => {
     for (const body of [
       {},
       { cron: "0 9 * * *", scheduleIntervalSeconds: 60 },
       { cron: "nope" },
-      { runAt: new Date(Date.now() - 1000).toISOString() },
+      { runAt: "not-a-datetime" },
       { runAt: new Date(Date.now() + 3600_000).toISOString(), maxRuns: 3 },
     ]) {
       const res = await previewPOST(req(`${BASE}/tasks/preview-next-run`, { token: readToken, body }));
