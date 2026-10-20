@@ -118,6 +118,9 @@ model TaskExecution {
   startedAt         DateTime?         @map("started_at") @db.DateTime(6)
   finishedAt        DateTime?         @map("finished_at") @db.DateTime(6)
   hardDeadlineAt    DateTime?         @map("hard_deadline_at") @db.DateTime(6) // 开跑门写定的"物理上不可能还活着"期限（DB 时钟），对账超界判死唯一依据
+  claimToken        String?           @map("claim_token") @db.VarChar(36)
+  claimExpiresAt    DateTime?         @map("claim_expires_at") @db.DateTime(6)
+  nextAttemptAt     DateTime?         @map("next_attempt_at") @db.DateTime(6)
   status            RunStatus         @default(pending)
   attempt           Int
   durationMs        Int?              @map("duration_ms")
@@ -135,6 +138,7 @@ model TaskExecution {
   @@index([taskId, startedAt])
   @@index([status, startedAt])
   @@index([status, hardDeadlineAt])
+  @@index([status, nextAttemptAt, claimExpiresAt])
   @@map("task_execution")
 }
 

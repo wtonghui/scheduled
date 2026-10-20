@@ -22,14 +22,15 @@ import type { RunTaskDefinition } from "../src/modules/execution/service";
  */
 
 export type ClaimItem =
-  | { kind: "scheduled"; task: RunTaskDefinition; scheduledAt: Date }
+  | { kind: "scheduled"; task: RunTaskDefinition; scheduledAt: Date; executionId?: string; claimToken?: string }
   | {
       kind: "manual";
       task: RunTaskDefinition;
       scheduledAt: Date;
       executionId: string;
+      claimToken?: string;
       /** 执行行 trigger：manual=带外调用（不碰 task 租约）；queued=调度家族（拿租约续租） */
-      trigger: "manual" | "queued";
+      trigger: "manual" | "queued" | "scheduled";
     };
 
 /**
@@ -220,6 +221,8 @@ function pendingExecutionsSelectSql(batchSize: number): { sql: string; params: n
     sql: `SELECT te.id, te.scheduled_at AS scheduledAt, te.task_id AS taskId, te.\`trigger\` AS \`trigger\`
       FROM task_execution te
       WHERE te.status = 'pending'
+        AND (te.next_attempt_at IS NULL OR te.next_attempt_at <= NOW(3))
+        AND (te.claim_expires_at IS NULL OR te.claim_expires_at < NOW(3))
         AND (te.\`trigger\` IN ('manual', 'queued')
               OR te.created_at < DATE_SUB(NOW(), INTERVAL ? SECOND))
       ORDER BY te.created_at ASC
@@ -330,6 +333,23 @@ function claimDueSql(plan: DuePlan, workerId: string, leaseSeconds: number): Pri
   `;
 }
 
+async function persistScheduledClaim(
+  tx: Prisma.TransactionClient, row: DueRow, tick: Date, leaseSeconds: number,
+): Promise<{ executionId: string; claimToken: string }> {
+  const claimToken = randomUUID();
+  const execution = await tx.taskExecution.create({ data: {
+    taskId: row.id,
+    idempotencyKey: `${row.id}:${tick.toISOString()}:a1`,
+    scheduledAt: tick, attempt: 1, trigger: "scheduled", status: "pending",
+    systemUserId: row.systemUserId, notifySnapshot: notifySnapshotForClaim(row), claimToken,
+  } });
+  await tx.$executeRaw`UPDATE task_execution
+    SET claim_expires_at = DATE_ADD(NOW(3), INTERVAL ${leaseSeconds} SECOND)
+    WHERE id = ${execution.id}`;
+  await tx.task.update({ where: { id: row.id }, data: { consumedRuns: { increment: 1 } } });
+  return { executionId: execution.id, claimToken };
+}
+
 /**
  * 认领失败定夺（SETTLE 阶段，事务外，只走失败路径）：重读区分被抢先（tick 已变→不管）、
  * 配额用尽/超窗（条件停用，tick guard 防覆盖）。误判最多多打日志，不影响正确性。
@@ -388,6 +408,7 @@ export async function claimDueItems(
   batchSize: number,
   _skipLockedOverride?: boolean,
 ): Promise<ClaimItem[]> {
+  if (batchSize <= 0) return [];
   const started = Date.now();
   const now = new Date();
 
@@ -444,6 +465,7 @@ export async function claimDueItems(
   await prisma.$transaction(async (tx) => {
     // 1) 到期任务
     for (const plan of plans) {
+      if (items.length >= batchSize) break;
       if (handled.has(plan.row.id)) {
         continue;
       }
@@ -469,6 +491,7 @@ export async function claimDueItems(
         kind: "scheduled",
         task: toTaskDefinition(plan.row),
         scheduledAt: plan.tick,
+        ...(await persistScheduledClaim(tx, plan.row, plan.tick, leaseSeconds)),
       });
     }
 
@@ -491,6 +514,7 @@ export async function claimDueItems(
         continue;
       }
       if (row.overlapPolicy === "run") {
+        if (items.length >= batchSize) continue;
         // 显式允许并行：无视租约强领（用户自担双跑风险），但 tick guard + endsAt/maxRuns 谓词仍要：
         // 读写之间配额被打满时写瞬间驳回（0 行 → settle 定夺停用），配额永不超发
         // 停用原因与停用写原子同行：继续跑则清空，重启用语义
@@ -519,6 +543,7 @@ export async function claimDueItems(
           kind: "scheduled",
           task: toTaskDefinition(row),
           scheduledAt: tick,
+          ...(await persistScheduledClaim(tx, row, tick, leaseSeconds)),
         });
         continue;
       }
@@ -594,19 +619,24 @@ export async function claimDueItems(
 
     // 3) 运行/补跑/排队候选：pending 执行行（run-now、排队行或陈旧遗留行）
     for (const exec of manual) {
+      if (items.length >= batchSize) break;
       const row = byId.get(exec.taskId);
       if (!row) {
         continue;
       }
-      if (exec.trigger === "queued") {
+      const claimToken = randomUUID();
+      if (exec.trigger === "queued" || exec.trigger === "scheduled") {
         // 初筛（租约有效则等）+ 原子谓词双保险：写瞬间租约仍有效则认领失败，不抢跑
         const until = leaseUntil.get(exec.taskId);
         if (until != null && until > Date.now()) {
           continue;
         }
         const claimed = await tx.$executeRaw(
-          Prisma.sql`UPDATE task_execution SET status = 'running'
+          Prisma.sql`UPDATE task_execution SET claim_token = ${claimToken},
+              claim_expires_at = DATE_ADD(NOW(3), INTERVAL ${leaseSeconds} SECOND)
             WHERE id = ${exec.id} AND status = 'pending'
+            AND (claim_expires_at IS NULL OR claim_expires_at < NOW(3))
+            AND (next_attempt_at IS NULL OR next_attempt_at <= NOW(3))
             AND NOT EXISTS (SELECT 1 FROM task WHERE id = ${exec.taskId} AND claimed_until > NOW())`,
         );
         if (claimed === 0) {
@@ -627,10 +657,11 @@ export async function claimDueItems(
         });
         items.push({
           kind: "manual",
-          trigger: "queued",
           task: toTaskDefinition(row),
           scheduledAt: new Date(exec.scheduledAt),
           executionId: exec.id,
+          claimToken,
+          trigger: exec.trigger,
         });
         continue;
       }
@@ -639,7 +670,11 @@ export async function claimDueItems(
       // 对账凭名单豁免。started_at 落库供名单公示前的宽限判定。
       // 抢不到（status 已非 pending）则跳过，多实例仍恰好一次
       const manualClaimed = await tx.$executeRaw(
-        Prisma.sql`UPDATE task_execution SET status = 'running', started_at = NOW() WHERE id = ${exec.id} AND status = 'pending'`,
+        Prisma.sql`UPDATE task_execution SET claim_token = ${claimToken},
+            claim_expires_at = DATE_ADD(NOW(3), INTERVAL ${leaseSeconds} SECOND)
+          WHERE id = ${exec.id} AND status = 'pending'
+            AND (claim_expires_at IS NULL OR claim_expires_at < NOW(3))
+            AND (next_attempt_at IS NULL OR next_attempt_at <= NOW(3))`,
       );
       if (manualClaimed === 0) {
         continue;
@@ -655,6 +690,7 @@ export async function claimDueItems(
         task: toTaskDefinition(row),
         scheduledAt: new Date(exec.scheduledAt),
         executionId: exec.id,
+        claimToken,
       });
     }
   });

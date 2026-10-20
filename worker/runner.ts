@@ -81,13 +81,16 @@ export function createRunner(maxConcurrency: number, options: RunnerOptions = {}
         const p =
           item.kind === "manual"
             ? pool.run(() =>
-                runTaskWithScheduledAt(item.task, item.scheduledAt, "manual", {
+                runTaskWithScheduledAt(item.task, item.scheduledAt, item.trigger === "manual" ? "manual" : "scheduled", {
                   executionId: item.executionId,
+                  claimToken: item.claimToken,
                   externalSignal: abortSignal,
                 }),
               )
             : pool.run(() =>
                 runTaskWithScheduledAt(item.task, item.scheduledAt, "scheduled", {
+                  executionId: item.executionId,
+                  claimToken: item.claimToken,
                   externalSignal: abortSignal,
                 }),
               );
@@ -97,7 +100,7 @@ export function createRunner(maxConcurrency: number, options: RunnerOptions = {}
           claimedExecutionIds.add(item.executionId);
           // 续租集合：只有调度家族（queued 拿了 task 租约要续）才进；
           // manual 带外调用不碰租约，不进续租集合
-          if (item.trigger === "queued") {
+          if (item.trigger !== "manual") {
             incTask(item.task.id);
           }
         } else {
@@ -117,7 +120,7 @@ export function createRunner(maxConcurrency: number, options: RunnerOptions = {}
             inFlight.delete(p);
             if (item.kind === "manual") {
               claimedExecutionIds.delete(item.executionId);
-              if (item.trigger === "queued") {
+              if (item.trigger !== "manual") {
                 decTask(item.task.id);
               }
             } else {

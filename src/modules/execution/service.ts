@@ -93,7 +93,8 @@ async function createExecution(
   systemUserId?: string | null,
 ) {
   try {
-    const created = await prisma.taskExecution.create({
+    return await prisma.$transaction(async (tx) => {
+    const created = await tx.taskExecution.create({
       data: {
         taskId,
         idempotencyKey,
@@ -108,12 +109,13 @@ async function createExecution(
     // queued 走 claim 排队分支另计）。只在真实创建时 +1，P2002 复用不加。
     // 单语句原子增，多 pod 不丢数；归档搬运动它（计数含已归档，配额永不复活）。
     if (attempt === 1 && trigger === "scheduled") {
-      await prisma.task.update({
+      await tx.task.update({
         where: { id: taskId },
         data: { consumedRuns: { increment: 1 } },
       });
     }
     return created;
+    });
   } catch (error) {
     // 并发重复领取 → 幂等复用既有行
     if ((error as { code?: string }).code === "P2002") {
@@ -435,7 +437,7 @@ export async function runTaskWithScheduledAt(
   task: RunTaskDefinition,
   scheduledAt: Date,
   trigger: "scheduled" | "manual",
-  opts: { executionId?: string; externalSignal?: AbortSignal } = {},
+  opts: { executionId?: string; claimToken?: string; externalSignal?: AbortSignal } = {},
 ): Promise<RunOutcome> {
   const executor = getExecutor(task.taskType);
   const input: TaskExecutorInput = {
@@ -473,7 +475,6 @@ export async function runTaskWithScheduledAt(
     }
 
     const startedAt = new Date();
-    taskInFlight.inc();
     // 开跑门：pending/running 才开跑；被人抢先终结（对账）则尊重 verdict，不复活执行。
     // 同语句写 hard_deadline_at（DB 时钟 NOW(3)）：本 run 的生存期物理上界 + 余量。
     // 这是执行行自带的"不可能还活着"期限——对账只认超界判死（构造性零误杀），
@@ -481,27 +482,18 @@ export async function runTaskWithScheduledAt(
     const deadlineSec = Math.ceil(
       (maxExecutionLifetimeMs(task) + config.EXEC_OVERRUN_MARGIN_MS) / 1000,
     );
-    // 门谓词按"行从哪来"分两条：
-    // - 经 executionId 领来的行（manual/queued 首跑）：claim 事务已把它翻成 running，
-    //   认 'pending/running'——这个 running 本就是本调用的认领痕迹（补跑翻转必带
-    //   started_at，同样放行是拿回自己翻的行）。
-    // - 本调用刚创建的行（scheduled 首跑 / manual 重试）：认 pending，或
-    //   “running 且 started_at 仍为 NULL"。后者区分两类 running：
-    //   ① 同幂等键 twin 已开跑（正常 join，老行为测试即利用此点）；
-    //   ② 补跑通道把 pending 翻走——翻转必写 started_at（scheduler 手动分支），
-    //      started_at 非空即"行被别实例拿走"→ 0 行让位，不执行（防双副作用）。
-    //   两类判据对 fresh 调用者构成自然的"他方认领"标记。
+    // Only a pending row owned by this claim can start. Starting records the
+    // timestamp in the same statement; a duplicate caller can never reopen it.
     const gateStatusPred =
-      opts.executionId != null && attempt === 1
-        ? Prisma.raw("status IN ('pending', 'running')")
-        : Prisma.raw("(status = 'pending' OR (status = 'running' AND started_at IS NULL))");
+      opts.claimToken && attempt === 1
+        ? Prisma.sql`claim_token = ${opts.claimToken} AND claim_expires_at > NOW(3)`
+        : Prisma.sql`claim_token IS NULL`;
     const began = await prisma.$executeRaw(
-      Prisma.sql`UPDATE task_execution SET status = 'running',
+      Prisma.sql`UPDATE task_execution SET status = 'running', started_at = NOW(3),
           hard_deadline_at = DATE_ADD(NOW(3), INTERVAL ${deadlineSec} SECOND)
-        WHERE id = ${execution.id} AND ${gateStatusPred}`,
+        WHERE id = ${execution.id} AND status = 'pending' AND ${gateStatusPred}`,
     );
     if (began === 0) {
-      taskInFlight.dec();
       const current = await prisma.taskExecution.findUnique({ where: { id: execution.id } });
       const st = current?.status;
       if (st === "succeeded" || st === "failed" || st === "dead" || st === "timeout") {
@@ -512,6 +504,16 @@ export async function runTaskWithScheduledAt(
         return { executionId: execution.id, status: st };
       }
       if (st === "running") {
+        if (current?.hardDeadlineAt) {
+          const waitUntil = Date.now() + maxExecutionLifetimeMs(task) + config.EXEC_OVERRUN_MARGIN_MS;
+          while (Date.now() < waitUntil && !opts.externalSignal?.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            const joined = await prisma.taskExecution.findUnique({ where: { id: execution.id } });
+            if (joined && ["succeeded", "failed", "dead", "timeout", "interrupted"].includes(joined.status)) {
+              return { executionId: joined.id, status: joined.status } as RunOutcome;
+            }
+          }
+        }
         // 被别实例抢先翻 running（极端：本进程冻结越过补跑宽限）：让位不执行，
         // 终态由抢到方写。抛错走 runner 的 "failed without outcome" 告警通道，不伪造结果。
         logger.warn(
@@ -525,6 +527,7 @@ export async function runTaskWithScheduledAt(
       throw new Error(`execution ${execution.id} vanished before start`);
     }
 
+    taskInFlight.inc();
     try {
       // externalSignal 为进程级中止（如 shutdown 超时强杀）
       // 回调触发类型（sqleditor 约定）：重试 attempt（失败后重新执行）→ 3，
