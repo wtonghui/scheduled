@@ -6,15 +6,20 @@
 services:
   scheduled:
     build: .
-    image: scheduled:latest
+    image: ${SCHEDULED_IMAGE:-scheduled:latest}
     restart: unless-stopped
     ports:
-      - "8080:3000"
+      - "${SCHEDULED_PORT:-8080}:3000"
     env_file:
-      - .env.production
+      - ${SCHEDULED_ENV_FILE:-.env.production}
+    stop_grace_period: ${SCHEDULED_STOP_GRACE_PERIOD:-90s}
+    expose:
+      - "9464"
     environment:
       # next start / prisma migrate 需要生产模式；worker 亦以 production 模式运行
       - NODE_ENV=production
+      - WORKER_METRICS_HOST=0.0.0.0
+      - WORKER_METRICS_PORT=9464
     healthcheck:
       # 纯存活探针（/api/v1/healthz 不依赖依赖项；readyz 含 SMTP，用作文档化就绪验证）
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/v1/healthz"]

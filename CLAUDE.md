@@ -1,5 +1,14 @@
 # CLAUDE.md
 
+## 2026-10-20 可靠性修复后的约定（优先于下方历史描述）
+
+- 到期领取在同一事务内持久化 pending 执行、占配额并推进计划；领取标识/期限与开跑状态分离。
+- Worker 启动不再调用 advanceMissedRuns 丢弃积压。显式丢弃需使用 scripts/discard-missed.ts，产生 missed 审计。
+- 重试意图先持久化再等待；孤儿与关停中的未知结果使用 interrupted，不当作已知业务失败。
+- Worker 指标使用本进程 9464 /metrics；Web 的注册表不共享 Worker 内存。readyz 包含 Worker 活性。
+- entrypoint 默认只启动；scripts/deploy.sh 在替换应用前单独迁移和 seed。回滚、保留期限与验收见 docs/reliability-remediation-2026-10-20.md。
+- 本次后续提交按用户要求使用中文。
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## 项目概览

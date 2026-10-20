@@ -1,0 +1,22 @@
+groups:
+  - name: scheduled-reliability
+    rules:
+      - alert: ScheduledWorkerUnavailable
+        expr: up{job="scheduled-worker"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "调度 Worker 指标端点不可用" }
+      - alert: ScheduledUnknownExecutionResult
+        expr: increase(scheduled_orphan_reconciled_total[5m]) > 0 or increase(scheduled_task_runs_total{status="interrupted"}[5m]) > 0
+        labels: { severity: warning }
+        annotations: { summary: "执行结果未知，请核验下游后确认结果" }
+      - alert: ScheduledNotificationDeadLetter
+        expr: scheduled_outbox_dead > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "通知存在死信，需要排查或补发" }
+      - alert: ScheduledNotificationBacklog
+        expr: scheduled_outbox_pending + scheduled_outbox_failed > 100
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "通知持续积压，请检查下游及中继容量" }

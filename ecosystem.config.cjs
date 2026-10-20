@@ -2,7 +2,7 @@
  * 生产容器内 PM2 配置（docker-entrypoint.sh 以 pm2-runtime 前台加载，PM2 即 PID1）。
  * - web：next start（Node 服务）
  * - worker：tsx 常驻（调度/执行/中继）
- * 单实例即可；多 worker 实例的领取安全由 SKIP LOCKED 保证，扩实例时直接 PM2 加实例数。
+ * Each container runs one worker; scale containers with distinct metric endpoints.
  */
 module.exports = {
   apps: [
@@ -14,6 +14,7 @@ module.exports = {
       autorestart: true,
       max_restarts: 20,
       restart_delay: 2000,
+      kill_timeout: 60000,
       time: true,
     },
     {
@@ -24,6 +25,7 @@ module.exports = {
       autorestart: true,
       max_restarts: 20,
       restart_delay: 2000,
+      kill_timeout: Math.max(60000, Number(process.env.SHUTDOWN_GRACE_MS || 10000) + 20000),
       time: true,
     },
   ],
