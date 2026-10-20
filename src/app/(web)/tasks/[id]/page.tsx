@@ -101,6 +101,8 @@ function stopReasonLabel(reason: string | null): string | null {
       return "手动停止";
     case "run_once_done":
       return "仅执行一次，已自动停止";
+    case "missed":
+      return "已明确丢弃漏触发执行";
     case "ends_at":
       return "已到截止时间";
     case "max_runs":
@@ -178,6 +180,16 @@ export default function TaskDetailPage() {
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : String(err));
     }
+  };
+
+  const cancelPending = async () => {
+    const approved = await confirm({ title: "取消此任务的待执行记录？", description: "取消尚未开跑的记录。在途执行会继续；后续定时触发仍按启用状态运行。", confirmText: "取消待执行", tone: "primary" });
+    if (!approved) return;
+    try {
+      const response = await api.post<{ cancelled: number }>(`/api/v1/tasks/${id}/cancel-pending`);
+      toast(`已取消 ${response.data.cancelled} 条待执行记录`, "info");
+      await load();
+    } catch (err) { setError(err instanceof ApiClientError ? err.message : String(err)); }
   };
 
   /** 配额复活：清零 + 重启用一次 PATCH 原子提交（version 锁防并发覆盖）。 */
@@ -377,6 +389,9 @@ export default function TaskDetailPage() {
             </Button>
             <Button variant="secondary" size="sm" onClick={runNow}>
               立即运行
+            </Button>
+            <Button variant="secondary" size="sm" onClick={cancelPending}>
+              取消待执行
             </Button>
             {!task.enabled && task.maxRuns != null && (task.consumedRuns ?? 0) > 0 ? (
               <Button variant="secondary" size="sm" onClick={reviveQuota}>

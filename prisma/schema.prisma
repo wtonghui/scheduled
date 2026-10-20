@@ -39,6 +39,7 @@ enum TaskStopReason {
   max_runs
   no_future_schedule
   unknown
+  missed
 }
 
 model Tenant {

@@ -1105,6 +1105,25 @@ export async function remove(tenantId: string, id: string): Promise<void> {
 /** run-now 短窗去重：N 秒内同任务已有 manual 未终态行 → 直接复用（防双击/网关重试双执行）。 */
 const RUN_NOW_DEDUP_MS = 10_000;
 
+/** Cancel queued work explicitly; pausing the schedule deliberately does not do this. */
+export async function cancelPendingExecutions(tenantId: string, taskId: string): Promise<number> {
+  return prisma.$transaction(async (tx) => {
+    const locked = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+      "SELECT id FROM task WHERE id = ? AND tenant_id = ? FOR UPDATE", taskId, tenantId,
+    );
+    if (!locked.length) throw new AppError(404, "NOT_FOUND", "task not found");
+    const refund = await tx.taskExecution.count({ where: {
+      taskId, status: "pending", attempt: 1, trigger: { in: ["scheduled", "queued"] },
+    } });
+    const changed = await tx.taskExecution.updateMany({ where: { taskId, status: "pending" }, data: {
+      status: "skipped", finishedAt: new Date(), claimToken: null, claimExpiresAt: null,
+      error: { class: "cancelled", message: "pending execution cancelled by operator" },
+    } });
+    if (refund) await tx.task.update({ where: { id: taskId }, data: { consumedRuns: { decrement: refund } } });
+    return changed.count;
+  });
+}
+
 /** run-now：创建一次 manual 执行（绕过调度立即入队）。 */
 export async function runTaskNow(tenantId: string, taskId: string) {
   return prisma.$transaction(async (tx) => {

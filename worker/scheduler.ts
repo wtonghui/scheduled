@@ -814,8 +814,9 @@ export async function advanceMissedRuns(
           // 到此 maxRuns/endsAt 已处理（上早退），只剩无下次 → 停用（tick guard 防盖住领取循环的推进）；
           // 单次任务归 run_once_done，其余归无未来计划
           if (!next) {
-            const stopReason = task.runAt ? "run_once_done" : "no_future_schedule";
-            await prisma.task.updateMany({
+            const stopReason = task.runAt ? "missed" : "no_future_schedule";
+            await prisma.$transaction(async (tx) => {
+            const changed = await tx.task.updateMany({
               where: { id: task.id, nextRunAt: tick },
               data: {
                 nextRunAt: null,
@@ -825,11 +826,24 @@ export async function advanceMissedRuns(
                 disabledBy: actorId,
               },
             });
+            if (changed.count) await tx.taskExecution.create({ data: {
+              taskId: task.id, idempotencyKey: `${task.id}:${tick.toISOString()}:missed`,
+              scheduledAt: tick, attempt: 1, trigger: "missed", status: "skipped", finishedAt: now,
+              error: { class: "misfire", message: "overdue tick explicitly discarded by operator", actor: actorId },
+            } });
+            });
             return;
           }
-          await prisma.task.updateMany({
+          await prisma.$transaction(async (tx) => {
+          const changed = await tx.task.updateMany({
             where: { id: task.id, nextRunAt: tick },
             data: { nextRunAt: next },
+          });
+          if (changed.count) await tx.taskExecution.create({ data: {
+            taskId: task.id, idempotencyKey: `${task.id}:${tick.toISOString()}:missed`,
+            scheduledAt: tick, attempt: 1, trigger: "missed", status: "skipped", finishedAt: now,
+            error: { class: "misfire", message: "overdue ticks coalesced by explicit operator discard", actor: actorId },
+          } });
           });
         }),
       ),
@@ -849,6 +863,14 @@ export async function reclaimExpiredLeases(now = new Date()): Promise<number> {
     data: { claimedBy: null, claimedUntil: null },
   });
   return result.count;
+}
+
+/** Starting or scaling workers must never discard another worker's overdue backlog. */
+export async function recoverWorkerState(): Promise<void> {
+  await reclaimExpiredLeases();
+  for (let round = 0; round < 100; round += 1) {
+    if (await reconcileOrphanExecutions() === 0) break;
+  }
 }
 
 /**

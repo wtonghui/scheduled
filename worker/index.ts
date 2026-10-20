@@ -17,11 +17,11 @@ import { createRunner } from "./runner";
 import { startMetricsServer } from "./metrics-server";
 import type { Server } from "node:http";
 import {
-  advanceMissedRuns,
   claimDueItems,
   reclaimExpiredLeases,
   reconcileOrphanExecutions,
   renewTaskLeases,
+  recoverWorkerState,
 } from "./scheduler";
 import { runWebhookRelayOnce } from "./webhook-relay";
 
@@ -303,27 +303,9 @@ async function main(): Promise<void> {
     "worker starting",
   );
 
-  // 重启对账：停机期间错过的调度**不补跑**（仅推进 next_run_at）；回收过期租约；整定孤儿执行
-  const advanced = await advanceMissedRuns(new Date(), undefined, workerId);
-  if (advanced > 0) {
-    logger.info({ advanced }, "advanced missed runs after restart");
-  }
-  const reclaimed = await reclaimExpiredLeases();
-  if (reclaimed > 0) {
-    logger.info({ reclaimed }, "reclaimed expired leases");
-  }
-  // 对账每轮 take 200 以内，大积压要循环消化；防 DB 持续失败/脏数据死循环，顶 100 轮（2 万行）
-  let totalReconciled = 0;
-  for (let round = 0; round < 100; round += 1) {
-    const handled = await reconcileOrphanExecutions();
-    if (handled === 0) {
-      break;
-    }
-    totalReconciled += handled;
-  }
-  if (totalReconciled > 0) {
-    logger.info({ reconciled: totalReconciled }, "reconciled orphan executions after restart");
-  }
+  // Preserve overdue work on restart/scale-out. Normal claims coalesce repeated
+  // missed ticks into one execution, then advance to the next future tick.
+  await recoverWorkerState();
 
   void (heartbeatTimer = setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL_MS));
   void (renewTimer = setInterval(() => void renewLeasesOnce(), RENEW_INTERVAL_MS));

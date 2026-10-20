@@ -48,6 +48,7 @@ const STOP_REASON_SHORT: Record<string, string> = {
   max_runs: "满次",
   no_future_schedule: "无计划",
   unknown: "未知",
+  missed: "漏执行",
 };
 
 function scheduleLabel(t: TaskItem): string {
