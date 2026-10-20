@@ -48,6 +48,13 @@ export function classifyError(error: unknown): RetryVerdict {
   if (err && typeof err.code === "string" && RETRYABLE_NETWORK_CODES.has(err.code)) {
     return "retryable";
   }
+  // Node fetch wraps transport errors in TypeError with the network code in cause.
+  let cause: unknown = (error as { cause?: unknown } | null)?.cause;
+  for (let depth = 0; cause && depth < 5; depth += 1) {
+    const nested = cause as { code?: unknown; cause?: unknown };
+    if (typeof nested.code === "string" && RETRYABLE_NETWORK_CODES.has(nested.code)) return "retryable";
+    cause = nested.cause;
+  }
 
   // SMTP 响应码（nodemailer responseCode）：4xx=瞬断（421/451/452 灰名单/限流）可重试，5xx=永久。
   // 优先级高于 code：EENVELOPE+421 应重试，EENVELOPE+550 应死信。

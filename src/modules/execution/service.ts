@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { config } from "@/lib/config";
 import { withTimeout } from "@/lib/concurrency";
 import { prisma } from "@/lib/db";
@@ -453,12 +455,17 @@ export async function runTaskWithScheduledAt(
     signal: new AbortController().signal,
   };
 
-  for (let attempt = 1; attempt <= task.maxAttempts; attempt += 1) {
+  const resumed = opts.executionId
+    ? await prisma.taskExecution.findUniqueOrThrow({ where: { id: opts.executionId } })
+    : null;
+  let executionId = opts.executionId;
+  let claimToken = opts.claimToken;
+  for (let attempt = resumed?.attempt ?? 1; attempt <= task.maxAttempts; attempt += 1) {
     const key = `${task.id}:${scheduledAt.toISOString()}:a${attempt}`;
 
     const execution =
-      opts.executionId && attempt === 1
-        ? await prisma.taskExecution.findUnique({ where: { id: opts.executionId } })
+      executionId
+        ? await prisma.taskExecution.findUnique({ where: { id: executionId } })
         : await createExecution(task.id, key, scheduledAt, attempt, trigger, task.systemUserId);
 
     if (!execution) {
@@ -485,8 +492,8 @@ export async function runTaskWithScheduledAt(
     // Only a pending row owned by this claim can start. Starting records the
     // timestamp in the same statement; a duplicate caller can never reopen it.
     const gateStatusPred =
-      opts.claimToken && attempt === 1
-        ? Prisma.sql`claim_token = ${opts.claimToken} AND claim_expires_at > NOW(3)`
+      claimToken
+        ? Prisma.sql`claim_token = ${claimToken} AND claim_expires_at > NOW(3)`
         : Prisma.sql`claim_token IS NULL`;
     const began = await prisma.$executeRaw(
       Prisma.sql`UPDATE task_execution SET status = 'running', started_at = NOW(3),
@@ -646,8 +653,10 @@ export async function runTaskWithScheduledAt(
         const delayMs = computeRetryDelayMs(retryBaseMs, attempt - 1);
         logger.info({ task_id: task.id, attempt, delayMs }, "task attempt failed, will retry");
         taskAttemptsTotal.inc({ status: terminal });
-        await prisma.taskExecution.update({
-          where: { id: execution.id },
+        const nextToken = randomUUID();
+        const next = await prisma.$transaction(async (tx) => {
+          const ended = await tx.taskExecution.updateMany({
+          where: { id: execution.id, status: "running" },
           data: {
             status: terminal,
             startedAt,
@@ -656,7 +665,24 @@ export async function runTaskWithScheduledAt(
             error: errorJson,
           },
         });
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+          if (ended.count === 0) throw new Error("execution closed before scheduling retry");
+          const next = await tx.taskExecution.create({ data: {
+            taskId: task.id, idempotencyKey: `${task.id}:${scheduledAt.toISOString()}:a${attempt + 1}`,
+            scheduledAt, attempt: attempt + 1, trigger: execution.trigger,
+            status: "pending", systemUserId: task.systemUserId,
+            claimToken: nextToken, notifySnapshot: execution.notifySnapshot ?? Prisma.JsonNull,
+          } });
+          const waitMs = Math.ceil(delayMs);
+          const reservationMs = waitMs + config.WORKER_LEASE_SECONDS * 1000;
+          await tx.$executeRaw`UPDATE task_execution
+            SET next_attempt_at = DATE_ADD(NOW(3), INTERVAL ${waitMs * 1000} MICROSECOND),
+                claim_expires_at = DATE_ADD(NOW(3), INTERVAL ${reservationMs * 1000} MICROSECOND)
+            WHERE id = ${next.id}`;
+          return next;
+        });
+        executionId = next.id;
+        claimToken = nextToken;
+        await delay(delayMs, undefined, { signal: opts.externalSignal });
         continue;
       }
 

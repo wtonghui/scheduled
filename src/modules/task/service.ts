@@ -697,7 +697,7 @@ export async function update(
   // payload / taskType 变更 → 重新拆分加密
   let payloadUpdate: Prisma.TaskUpdateInput["payload"] | undefined;
   let secretsUpdate: Uint8Array | null | undefined;
-  if ("payload" in data || data.taskType) {
+  if ("payload" in data || (data.taskType && data.taskType !== existing.taskType)) {
     const httpPayload = validatePayloadForType(
       effectiveType,
       "payload" in data ? data.payload : (existing.payload as Record<string, unknown>),

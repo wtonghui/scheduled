@@ -223,7 +223,7 @@ function pendingExecutionsSelectSql(batchSize: number): { sql: string; params: n
       WHERE te.status = 'pending'
         AND (te.next_attempt_at IS NULL OR te.next_attempt_at <= NOW(3))
         AND (te.claim_expires_at IS NULL OR te.claim_expires_at < NOW(3))
-        AND (te.\`trigger\` IN ('manual', 'queued')
+        AND (te.\`trigger\` IN ('manual', 'queued') OR te.next_attempt_at IS NOT NULL
               OR te.created_at < DATE_SUB(NOW(), INTERVAL ? SECOND))
       ORDER BY te.created_at ASC
       LIMIT ?`,
