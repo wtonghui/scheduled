@@ -61,6 +61,19 @@ async function setup() {
 }
 
 describe("durable execution claims", () => {
+  it("persists concurrent distinct ticks of one task without deadlocking quota writes", async () => {
+    const tenantId = await setup();
+    const task = await createTestTask(tenantId);
+    registerExecutor("noop", async () => ({ result: { ok: true } }));
+    const definition = { id: task.id, taskType: "noop" as const, payload: {}, payloadSecrets: null,
+      timeoutMs: 1000, maxAttempts: 1, tenantId, taskName: task.name,
+      recipients: [], notifyOn: [], webhookUrl: null, webhookSecret: null };
+    const now = Date.now();
+    const results = await Promise.allSettled(Array.from({ length: 4 }, (_, n) =>
+      runTaskWithScheduledAt(definition, new Date(now + n), "scheduled")));
+    expect(results.every((result) => result.status === "fulfilled")).toBe(true);
+    expect((await prisma.task.findUniqueOrThrow({ where: { id: task.id } })).consumedRuns).toBe(4);
+  });
   it("persists the tick and consumes quota before returning the claim", async () => {
     const tenantId = await setup();
     const task = await createTestTask(tenantId, { nextRunAt: new Date(Date.now() - 3000) });
