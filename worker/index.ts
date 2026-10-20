@@ -11,7 +11,7 @@ import {
   workerHeartbeats,
 } from "../src/lib/metrics";
 import { registerDefaultExecutors } from "../src/modules/execution/register";
-import { runArchiveOnce } from "./archive";
+import { runArchiveOnce, purgeArchivedRows } from "./archive";
 import { runEmailRelayOnce } from "./relay";
 import { createRunner } from "./runner";
 import { startMetricsServer } from "./metrics-server";
@@ -54,6 +54,7 @@ const dispatcher = createDispatcher(
   (items) => runner.submit(items), releaseUnstartedClaims,
 );
 let shuttingDown = false;
+let lastPollAt = Date.now();
 let metricsServer: Server | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let renewTimer: ReturnType<typeof setInterval> | null = null;
@@ -90,7 +91,7 @@ async function heartbeat(): Promise<void> {
       create: {
         instanceId: workerId,
         lastHeartbeatAt: new Date(),
-        status: "active",
+        status: shuttingDown ? "draining" : Date.now() - lastPollAt > Math.max(30000, INTERVAL_MS * 6) ? "stalled" : "active",
         claimedRunIds: [],
       },
       // 名单即本 worker 在途执行行（看板/排查用途）。对账判死不再依赖它——
@@ -98,7 +99,7 @@ async function heartbeat(): Promise<void> {
       // 心跳掉拍、公示竞态、manual/scheduled 双轨宽限这类代理证据链已全体退役。
       update: {
         lastHeartbeatAt: new Date(),
-        status: "active",
+        status: shuttingDown ? "draining" : Date.now() - lastPollAt > Math.max(30000, INTERVAL_MS * 6) ? "stalled" : "active",
         claimedRunIds: [...runner.claimedExecutionIds],
       },
     });
@@ -129,6 +130,7 @@ async function maintenanceTick(): Promise<void> {
         lastArchiveAt = Date.now();
         try {
           const summary = await runArchiveOnce();
+          await purgeArchivedRows();
           const total = summary.reduce((acc, s) => acc + s.moved, 0);
           if (total > 0) {
             logger.info({ summary }, "archived terminal rows");
@@ -198,6 +200,7 @@ async function runLoop(): Promise<void> {
       if (free > 0) {
         await dispatcher.run(free);
       }
+      lastPollAt = Date.now();
     } catch (error) {
       logger.error({ err: (error as Error).message }, "poll cycle failed (will retry)");
     }

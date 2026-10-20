@@ -216,3 +216,21 @@ export async function runArchiveOnce(now = new Date()): Promise<ArchiveSummary[]
   }
   return out;
 }
+
+/** Final retention is separate from archival so archive writes remain inspectable. */
+export async function purgeArchivedRows(now = new Date()): Promise<ArchiveSummary[]> {
+  const days = Math.max(config.RETENTION_DAYS, config.ARCHIVE_RETENTION_DAYS);
+  const cutoff = new Date(now.getTime() - days * 86400000);
+  const summaries: ArchiveSummary[] = [];
+  const started = Date.now();
+  for (const table of ["email_log_archive", "webhook_delivery_archive", "task_execution_archive"]) {
+    let moved = 0;
+    while (Date.now() - started < ARCHIVE_TIME_BUDGET_MS) {
+      const deleted = await prisma.$executeRawUnsafe(`DELETE FROM ${table} WHERE created_at < ? LIMIT ${ARCHIVE_BATCH}`, cutoff);
+      moved += deleted;
+      if (deleted < ARCHIVE_BATCH) break;
+    }
+    summaries.push({ table, moved });
+  }
+  return summaries;
+}

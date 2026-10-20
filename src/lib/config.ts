@@ -74,6 +74,7 @@ const EnvSchema = z.object({
   // retention：终态行保留天数（超期搬进 *_archive；pending/failed/in_progress/dead 永不搬）。
   // 改小前重估幂等键窗口（重复认领只在秒级，90 天物理不可达才安全）；钳 ≥7 防误配清空
   RETENTION_DAYS: z.coerce.number().int().min(7).max(3650).default(90),
+  ARCHIVE_RETENTION_DAYS: z.coerce.number().int().min(7).max(36500).default(365),
   // 附件内联上限（字节）：HEAD content-length 门 + href 透传判定用；超限只嵌链接不贴附件；0=纯链接模式。
   // href 由 nodemailer 发送时流式拉取（不经 worker 内存）；base64 膨胀约 37%，20MB 附件≈27MB 邮件，
   // 发件通道需放行对应上限；硬顶 32MB。

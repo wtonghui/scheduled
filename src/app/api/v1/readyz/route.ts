@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { getMailService } from "@/mail/port";
 import type { ApiEnvelope } from "@/lib/api-envelope";
+import { isWorkerReady } from "@/lib/worker-readiness";
 
 /**
  * 就绪探针（contracts/api.md §11）：DB 连接 + 邮件 provider verify()。
@@ -27,6 +28,8 @@ export async function GET(): Promise<NextResponse> {
     checks.mail = "fail";
   }
 
+  try { checks.worker = await isWorkerReady() ? "ok" : "fail"; }
+  catch { checks.worker = "fail"; }
   const ready = Object.values(checks).every((v) => v === "ok");
 
   if (ready) {
