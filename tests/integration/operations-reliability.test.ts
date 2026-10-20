@@ -1,8 +1,8 @@
 import { afterEach, expect, it } from "vitest";
 import { prisma } from "../../src/lib/db";
-import { claimDueItems, reconcileOrphanExecutions } from "../../worker/scheduler";
+import { claimDueItems, reconcileOrphanExecutions, recoverWorkerState, advanceMissedRuns } from "../../worker/scheduler";
 import { runArchiveOnce } from "../../worker/archive";
-import { runTaskNow } from "../../src/modules/task/service";
+import { runTaskNow, cancelPendingExecutions } from "../../src/modules/task/service";
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
 const tenants: string[] = [];
@@ -49,4 +49,33 @@ it("deduplicates concurrent manual clicks within the task transaction", async ()
   const { tenantId, task } = await setup();
   const calls = await Promise.all(Array.from({ length: 8 }, () => runTaskNow(tenantId, task.id)));
   expect(new Set(calls.map((run) => run.id)).size).toBe(1);
+});
+
+it("worker startup recovery preserves overdue work instead of dropping live backlog", async () => {
+  const { task } = await setup();
+  const tick = new Date(Date.now() - 120000);
+  await prisma.task.update({ where: { id: task.id }, data: { nextRunAt: tick } });
+  await recoverWorkerState();
+  expect((await prisma.task.findUniqueOrThrow({ where: { id: task.id } })).nextRunAt).toEqual(tick);
+});
+it("explicit missed-run discard leaves an audit and marks a missed one-shot honestly", async () => {
+  const { task } = await setup();
+  const tick = new Date(Date.now() - 120000);
+  await prisma.task.update({ where: { id: task.id }, data: { cron: null, runAt: tick, nextRunAt: tick } });
+  await advanceMissedRuns();
+  const current = await prisma.task.findUniqueOrThrow({ where: { id: task.id } });
+  expect(current.disabledReason).toBe("missed");
+  const audit = await prisma.taskExecution.findFirst({ where: { taskId: task.id, trigger: "missed" } });
+  expect(audit?.status).toBe("skipped");
+});
+it("explicit pending cancellation does not touch running executions", async () => {
+  const { tenantId, task } = await setup();
+  const pending = await runTaskNow(tenantId, task.id);
+  const running = await prisma.taskExecution.create({ data: {
+    taskId: task.id, idempotencyKey: `running-${task.id}`, scheduledAt: new Date(), attempt: 1,
+    trigger: "manual", status: "running", startedAt: new Date(),
+  } });
+  expect(await cancelPendingExecutions(tenantId, task.id)).toBe(1);
+  expect((await prisma.taskExecution.findUniqueOrThrow({ where: { id: pending.id } })).status).toBe("skipped");
+  expect((await prisma.taskExecution.findUniqueOrThrow({ where: { id: running.id } })).status).toBe("running");
 });
