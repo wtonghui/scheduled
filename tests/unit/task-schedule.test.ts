@@ -100,6 +100,21 @@ describe("CreateTaskSchema schedule fields", () => {
     ).toBe(false);
   });
 
+  it("maxAttempts 语义为重试次数（初试之外）：0=不重试合法，负数/超界拒绝", () => {
+    expect(
+      CreateTaskSchema.safeParse({ ...baseCreate, cron: "* * * * *", maxAttempts: 0 }).success,
+    ).toBe(true);
+    expect(
+      CreateTaskSchema.safeParse({ ...baseCreate, cron: "* * * * *", maxAttempts: 1 }).success,
+    ).toBe(true);
+    expect(
+      CreateTaskSchema.safeParse({ ...baseCreate, cron: "* * * * *", maxAttempts: -1 }).success,
+    ).toBe(false);
+    expect(
+      CreateTaskSchema.safeParse({ ...baseCreate, cron: "* * * * *", maxAttempts: 11 }).success,
+    ).toBe(false);
+  });
+
   it("defaults overlapPolicy to skip, rejects unknown policy", () => {
     const ok = CreateTaskSchema.safeParse({ ...baseCreate, cron: "* * * * *" });
     expect(ok.success && ok.data.overlapPolicy).toBe("skip");

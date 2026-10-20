@@ -935,8 +935,11 @@ export async function reconcileOrphanExecutions(): Promise<number> {
         (e.hard_deadline_at IS NOT NULL AND e.hard_deadline_at < NOW(3))
         OR
         (e.hard_deadline_at IS NULL AND TIME_TO_SEC(TIMEDIFF(NOW(3), COALESCE(e.started_at, e.created_at))) >
-          ROUND(t.max_attempts * (t.timeout_ms / 1000)
-            + (t.max_attempts - 1) * GREATEST(30000, IFNULL(t.retry_delay_ms, 1000)) / 1000
+          /* max_attempts = 重试次数（初试之外）：总尝试 = max_attempts + 1，与 retry.ts 同源。
+             未迁移的旧行（存量存的是旧“总次数”语义）此处回退窗口偏宽（多一次尝试时长），
+             只影响无 hard_deadline_at 的陈旧 pending 行，方向安全（少误杀）。 */
+          ROUND((t.max_attempts + 1) * (t.timeout_ms / 1000)
+            + t.max_attempts * GREATEST(30000, IFNULL(t.retry_delay_ms, 1000)) / 1000
             + ${marginSec}))
       )
     ORDER BY e.created_at

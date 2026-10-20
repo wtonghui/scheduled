@@ -162,7 +162,8 @@ export const CreateTaskSchema = z
     taskType: TaskTypeSchema.default("http"),
     payload: z.unknown(),
     enabled: z.boolean().default(true),
-    maxAttempts: z.number().int().min(1).max(10).default(3),
+    // 重试次数：失败后的重试上限（初试之外，0=不重试）；总尝试 = maxAttempts + 1
+    maxAttempts: z.number().int().min(0).max(10).default(3),
     timeoutMs: z.number().int().min(1000).max(7_200_000).default(30_000),
     recipients: z
       .array(z.string().email("invalid recipient email"))
@@ -223,7 +224,8 @@ export const UpdateTaskSchema = z
     taskType: TaskTypeSchema.optional(),
     payload: z.unknown().optional(),
     enabled: z.boolean().optional(),
-    maxAttempts: z.number().int().min(1).max(10).optional(),
+    // 重试次数：失败后的重试上限（初试之外，0=不重试，与创建同语义）
+    maxAttempts: z.number().int().min(0).max(10).optional(),
     timeoutMs: z.number().int().min(1000).max(7_200_000).optional(),
     recipients: z.array(z.string().email("invalid recipient email")).optional(),
     notifyOn: z.array(NotifyOnSchema).optional(),

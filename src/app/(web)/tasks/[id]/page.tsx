@@ -296,7 +296,7 @@ export default function TaskDetailPage() {
         ) : null}
       </code>,
     ],
-    ["重试上限", String(task.maxAttempts)],
+    ["重试上限", `${task.maxAttempts}（初试之外）`],
     ["重试等待", task.retryDelayMs != null ? `${task.retryDelayMs}ms` : "默认退避"],
     ["重叠策略", overlapLabel(task.overlapPolicy)],
     ["截止", task.endsAt ? new Date(task.endsAt).toLocaleString() : "持续到手动停"],

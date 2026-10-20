@@ -82,7 +82,7 @@ describe("durable execution claims", () => {
     const task = await createTestTask(tenantId);
     registerExecutor("noop", async () => ({ result: { ok: true } }));
     const definition = { id: task.id, taskType: "noop" as const, payload: {}, payloadSecrets: null,
-      timeoutMs: 1000, maxAttempts: 1, tenantId, taskName: task.name,
+      timeoutMs: 1000, maxAttempts: 0, tenantId, taskName: task.name,
       recipients: [], notifyOn: [], webhookUrl: null, webhookSecret: null };
     const now = Date.now();
     const results = await Promise.allSettled(Array.from({ length: 4 }, (_, n) =>
@@ -124,7 +124,7 @@ describe("durable execution claims", () => {
     });
     const definition = {
       id: task.id, taskType: "noop" as const, payload: {}, payloadSecrets: null,
-      timeoutMs: 1000, maxAttempts: 1, tenantId, taskName: task.name,
+      timeoutMs: 1000, maxAttempts: 0, tenantId, taskName: task.name,
       recipients: [], notifyOn: [], webhookUrl: null, webhookSecret: null,
     };
     const tick = new Date();

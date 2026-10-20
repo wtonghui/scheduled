@@ -56,7 +56,7 @@ async function loadTaskDef(taskId: string) {
     payload: (row.payload ?? {}) as Record<string, unknown>,
     payloadSecrets: null,
     timeoutMs: row.timeoutMs,
-    maxAttempts: 1,
+    maxAttempts: 0, // 不重试（初试之外计 0）
     tenantId: row.tenantId,
     taskName: row.name,
     recipients: (row.recipients as string[]) ?? [],

@@ -463,7 +463,8 @@ export async function runTaskWithScheduledAt(
     : null;
   let executionId = opts.executionId;
   let claimToken = opts.claimToken;
-  for (let attempt = resumed?.attempt ?? 1; attempt <= task.maxAttempts; attempt += 1) {
+  // maxAttempts = 失败后的重试次数（初试之外，0=不重试）；总尝试 = maxAttempts + 1。
+  for (let attempt = (resumed?.attempt ?? 1); attempt <= task.maxAttempts + 1; attempt += 1) {
     const key = `${task.id}:${scheduledAt.toISOString()}:a${attempt}`;
 
     const execution =
@@ -659,7 +660,8 @@ export async function runTaskWithScheduledAt(
         return { executionId: execution.id, status: "failed" };
       }
 
-      if (attempt < task.maxAttempts) {
+      if (attempt <= task.maxAttempts) {
+        // 已用重试 = attempt - 1（初试不计）；还能重试 ⇔ 已用 < maxAttempts。
         // 封顶跟随基线：默认 base=1000 时 cap 仍 30000（老行为不变）；
         // 自定义基线（如 300000）不再被 30s 钳住。抖动（uniform 随机）保留。
         const retryBaseMs = task.retryDelayMs ?? 1000;
@@ -721,10 +723,11 @@ export async function runTaskWithScheduledAt(
         {
           task_id: task.id,
           attempt,
-          max_attempts: task.maxAttempts,
+          retry_budget: task.maxAttempts,
+          total_attempts: task.maxAttempts + 1,
           err: (error as Error).message,
         },
-        "task dead-lettered after max attempts",
+        "task dead-lettered after retry budget exhausted",
       );
       if (!wroteDead) {
         return readCurrentOutcome(execution.id, "dead");

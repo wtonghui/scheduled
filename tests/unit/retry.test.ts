@@ -3,12 +3,29 @@ import {
   classifyError,
   computeRetryDelayMs,
   jitteredDelayMs,
+  maxExecutionLifetimeMs,
   retryWithJitter,
 } from "../../src/lib/retry";
 import { HttpError, TimeoutError } from "../../src/lib/errors";
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("maxExecutionLifetimeMs", () => {
+  // maxAttempts 语义 = 初试之外的重试次数：总尝试 = maxAttempts + 1
+  it("counts initial attempt plus retries: (n+1)x timeout + n x cap", () => {
+    // maxAttempts 0 = 不重试：生存期 = 一次超时，无重试等待
+    expect(maxExecutionLifetimeMs({ timeoutMs: 10_000, maxAttempts: 0 })).toBe(10_000);
+    // 默认封顶 30s（基线 1000 时 cap=max(30000,1000)）
+    expect(maxExecutionLifetimeMs({ timeoutMs: 10_000, maxAttempts: 3 })).toBe(
+      4 * 10_000 + 3 * 30_000,
+    );
+    // 自定义基线抬高封顶
+    expect(maxExecutionLifetimeMs({ timeoutMs: 5_000, maxAttempts: 2, retryDelayMs: 60_000 })).toBe(
+      3 * 5_000 + 2 * 60_000,
+    );
+  });
 });
 
 describe("classifyError", () => {

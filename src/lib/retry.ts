@@ -136,7 +136,8 @@ export function computeRetryDelayMs(baseMs: number, attemptIndex: number): numbe
 }
 
 /**
- * 单次 run 的生存期物理上界（毫秒）：maxAttempts × timeoutMs + (maxAttempts-1) × 重试等待封顶。
+ * 单次 run 的生存期物理上界（毫秒）：maxAttempts 语义为失败后的重试次数（不含初试），
+ * 总尝试 = maxAttempts + 1，即 (maxAttempts+1) × timeoutMs + maxAttempts × 重试等待封顶。
  * 与执行器实际退避公式（computeRetryDelayMs）同源同文件维护——封顶公式改了这里必须一起改。
  * 用途：开跑门写 hard_deadline_at（对账只认超界判死，见 worker/scheduler.ts 注释）。
  * 不含余量：调用方（service/reconcile）自行叠加 EXEC_OVERRUN_MARGIN_MS。
@@ -148,7 +149,7 @@ export function maxExecutionLifetimeMs(input: {
 }): number {
   const capMs = Math.max(30000, input.retryDelayMs ?? 1000);
   return (
-    input.timeoutMs * Math.max(1, input.maxAttempts) + capMs * Math.max(0, input.maxAttempts - 1)
+    input.timeoutMs * (input.maxAttempts + 1) + capMs * Math.max(0, input.maxAttempts)
   );
 }
 

@@ -92,7 +92,14 @@ registry.registerPath({
               taskType: { type: "string", enum: ["http", "noop"] },
               payload: { type: "object", additionalProperties: true },
               enabled: BOOL,
-              maxAttempts: { ...INT, minimum: 1, maximum: 10, default: 3 },
+              maxAttempts: {
+                ...INT,
+                minimum: 0,
+                maximum: 10,
+                default: 3,
+                description:
+                  "同次调度内失败后的重试次数（不含初试；0=不重试）；初试 + maxAttempts = 总尝试次数",
+              },
               timeoutMs: { ...INT, minimum: 1000, default: 30000 },
               recipients: { type: "array", items: { type: "string", format: "email" } },
               notifyOn: {

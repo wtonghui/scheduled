@@ -15,8 +15,8 @@ import {
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
 /**
- * US2 集成测试（T024）：领取幂等(SKIP LOCKED)、重试、超时、重启不补跑、重叠允许。
- * 本地 HTTP 测试服务器提供可控响应（需 SSRF_ALLOW_PRIVATE 测试开关）。
+ * US2 集成测试（T024）：领取幂等(SKIP LOCKED)、重试、超时、重启不补跑、重叠允许�?
+ * 本地 HTTP 测试服务器提供可控响应（需 SSRF_ALLOW_PRIVATE 测试开关）�?
  */
 
 let server: http.Server;
@@ -78,7 +78,7 @@ describe("worker execution", () => {
     baseUrl = await startServer();
     const tenant = await createTestTenant("worker-exec");
     tenantId = tenant.id;
-    // createTestTask 兜底 owner 需要租户至少一个 token
+    // createTestTask 兜底 owner 需要租户至少一�?token
     await createTestToken(tenant.id, ["tasks:read", "tasks:write"], "owner");
   });
 
@@ -103,7 +103,8 @@ describe("worker execution", () => {
       payload,
       payloadSecrets: null,
       timeoutMs: 1000,
-      maxAttempts: 1,
+      // 0 = 不重试（新语义：maxAttempts 为初试之外的重试次数�?
+      maxAttempts: 0,
       tenantId: "test-tenant",
       taskName: "test-task",
       recipients: [],
@@ -150,13 +151,13 @@ describe("worker execution", () => {
     expect(outcome.status).toBe("succeeded");
     const hit = requests.find((r) => r.url.startsWith("/ok"));
     const u = new URL(hit?.url ?? "", baseUrl);
-    expect(u.searchParams.get("existing")).toBe("1"); // 原 url query 保留
-    expect(u.searchParams.get("page")).toBe("2"); // params 字符串
-    expect(u.searchParams.get("verbose")).toBe("true"); // boolean → "true"
-    expect(u.searchParams.get("pageSize")).toBe("50"); // number → "50"
+    expect(u.searchParams.get("existing")).toBe("1"); // �?url query 保留
+    expect(u.searchParams.get("page")).toBe("2"); // params 字符�?
+    expect(u.searchParams.get("verbose")).toBe("true"); // boolean �?"true"
+    expect(u.searchParams.get("pageSize")).toBe("50"); // number �?"50"
   });
 
-  it("permanent 4xx → failed without retries", async () => {
+  it("permanent 4xx �?failed without retries", async () => {
     const task = await createTestTask(tenantId, { taskType: "noop" });
     const outcome = await runTaskWithScheduledAt(
       taskFor(task.id, { url: `${baseUrl}/not-found` }),
@@ -167,7 +168,7 @@ describe("worker execution", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("retryable 5xx → dead after maxAttempts (one row per attempt)", async () => {
+  it("retryable 5xx �?dead after retry budget exhausted (one row per attempt)", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0); // 0 延迟
     const task = await createTestTask(tenantId, { taskType: "noop" });
     const outcome = await runTaskWithScheduledAt(
@@ -180,8 +181,9 @@ describe("worker execution", () => {
       where: { taskId: task.id },
       orderBy: { attempt: "asc" },
     });
-    expect(rows.map((r) => r.attempt)).toEqual([1, 2, 3]);
-    expect(rows.map((r) => r.status)).toEqual(["failed", "failed", "dead"]);
+    // maxAttempts = 重试次数：初�?+ 3 次重�?= 4 �?
+    expect(rows.map((r) => r.attempt)).toEqual([1, 2, 3, 4]);
+    expect(rows.map((r) => r.status)).toEqual(["failed", "failed", "failed", "dead"]);
   });
 
   it("timeout counts as retryable and dead-letters on exhaustion", async () => {
@@ -197,7 +199,8 @@ describe("worker execution", () => {
       where: { taskId: task.id },
       orderBy: { attempt: "asc" },
     });
-    expect(rows.map((r) => r.status)).toEqual(["timeout", "dead"]);
+    // maxAttempts = 重试次数：初�?+ 2 次重�?= 3 �?
+    expect(rows.map((r) => r.status)).toEqual(["timeout", "timeout", "dead"]);
   });
 
   it("claim is idempotent: a second claim does not steal the task (SKIP LOCKED)", async () => {
@@ -214,7 +217,7 @@ describe("worker execution", () => {
     const row = await prisma.task.findUnique({ where: { id: task.id } });
     expect(row?.claimedBy).toBe("worker-a");
     expect(row?.claimedUntil).not.toBeNull();
-    // next_run_at 已推进（晚于原始到期时间，不补跑当前）
+    // next_run_at 已推进（晚于原始到期时间，不补跑当前�?
     expect(row?.nextRunAt?.getTime() ?? 0).toBeGreaterThan(task.nextRunAt?.getTime() ?? 0);
   });
 
@@ -245,7 +248,7 @@ describe("worker execution", () => {
     ]);
     const hits =
       a.filter((c) => c.task.id === task.id).length + b.filter((c) => c.task.id === task.id).length;
-    expect(hits).toBe(1); // 同一 tick 只出一行领取，输家走 settle 跳过
+    expect(hits).toBe(1); // 同一 tick 只出一行领取，输家�?settle 跳过
     const row = await prisma.task.findUnique({ where: { id: task.id } });
     expect(["worker-x", "worker-y"]).toContain(row?.claimedBy);
   });
@@ -255,7 +258,7 @@ describe("worker execution", () => {
       nextRunAt: new Date(Date.now() - 5_000),
     });
     await prisma.task.update({ where: { id: task.id }, data: { maxRuns: 1 } });
-    // 已消耗 1 次（配额用尽；计数列是唯一依据，执行行仅作真实感）
+    // 已消�?1 次（配额用尽；计数列是唯一依据，执行行仅作真实感）
     await prisma.taskExecution.create({
       data: {
         taskId: task.id,
@@ -298,7 +301,7 @@ describe("worker execution", () => {
       payload: {},
       payloadSecrets: null,
       timeoutMs: 500,
-      maxAttempts: 1,
+      maxAttempts: 0,
     });
     const task = await createTestTask(tenantId, { taskType: "noop" });
     const [a, b] = await Promise.all([
@@ -309,7 +312,7 @@ describe("worker execution", () => {
     expect(b.status).toBe("succeeded");
   });
 
-  it("stolen pending scheduled row (reclaim flip wrote started_at) → stand down, no double-run", async () => {
+  it("stolen pending scheduled row (reclaim flip wrote started_at) �?stand down, no double-run", async () => {
     const task = await createTestTask(tenantId, { taskType: "noop" });
     const scheduledAt = new Date();
     const stolen = await prisma.taskExecution.create({
@@ -320,12 +323,12 @@ describe("worker execution", () => {
         attempt: 1,
         trigger: "scheduled",
         status: "running",
-        // 补跑通道翻转的标记（scheduler.ts 手动分支写 started_at）
+        // 补跑通道翻转的标记（scheduler.ts 手动分支�?started_at�?
         startedAt: new Date(),
       },
     });
     const error = await runTaskWithScheduledAt(
-      taskFor(task.id, { url: `${baseUrl}/ok` }, { maxAttempts: 1 }),
+      taskFor(task.id, { url: `${baseUrl}/ok` }, { maxAttempts: 0 }),
       scheduledAt,
       "scheduled",
     ).then(
@@ -334,7 +337,7 @@ describe("worker execution", () => {
     );
     expect(error).toBeInstanceOf(Error);
     expect(error?.message).toContain("claimed elsewhere");
-    // 让位：不开跑（无 HTTP 副作用）、不写 hard_deadline_at（期限归抢到方）
+    // 让位：不开跑（�?HTTP 副作用）、不�?hard_deadline_at（期限归抢到方）
     expect(requests.filter((r) => r.url.startsWith("/ok"))).toHaveLength(0);
     const row = await prisma.taskExecution.findUnique({ where: { id: stolen.id } });
     expect(row?.status).toBe("running");
@@ -348,7 +351,7 @@ describe("worker execution", () => {
     r.submit([
       {
         kind: "scheduled",
-        task: taskFor(task.id, { url: `${baseUrl}/slow` }, { timeoutMs: 5000, maxAttempts: 1 }),
+        task: taskFor(task.id, { url: `${baseUrl}/slow` }, { timeoutMs: 5000, maxAttempts: 0 }),
         scheduledAt: new Date(),
       },
     ]);
@@ -365,7 +368,7 @@ describe("worker execution", () => {
     r.submit([
       {
         kind: "scheduled",
-        task: taskFor(task.id, { url: `${baseUrl}/slow` }, { timeoutMs: 5000, maxAttempts: 1 }),
+        task: taskFor(task.id, { url: `${baseUrl}/slow` }, { timeoutMs: 5000, maxAttempts: 0 }),
         scheduledAt: new Date(),
       },
     ]);
@@ -381,16 +384,16 @@ describe("worker execution", () => {
     r.submit([
       {
         kind: "scheduled",
-        task: taskFor(task.id, { url: `${baseUrl}/slow` }, { timeoutMs: 5000, maxAttempts: 1 }),
+        task: taskFor(task.id, { url: `${baseUrl}/slow` }, { timeoutMs: 5000, maxAttempts: 0 }),
         scheduledAt: tick,
       },
       {
         kind: "scheduled",
-        task: taskFor(task.id, { url: `${baseUrl}/ok` }, { timeoutMs: 5000, maxAttempts: 1 }),
+        task: taskFor(task.id, { url: `${baseUrl}/ok` }, { timeoutMs: 5000, maxAttempts: 0 }),
         scheduledAt: new Date(tick.getTime() + 1),
       },
     ]);
-    // 快的（/ok 即时）先跑完，慢的（/slow 3s）还在跑：幸存者不断续
+    // 快的�?ok 即时）先跑完，慢的（/slow 3s）还在跑：幸存者不断续
     await new Promise((resolve) => setTimeout(resolve, 600));
     expect(r.inFlightCount).toBe(1);
     expect([...r.runningTaskIds]).toContain(task.id);
@@ -402,7 +405,7 @@ describe("worker execution", () => {
     const task = await createTestTask(tenantId, { nextRunAt: new Date(Date.now() - 5000) });
     const claimed = await claimDueTasks("wk-lease", 1, 10, true);
     expect(claimed.some((c) => c.task.id === task.id)).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 1100)); // 1s 租约已过期
+    await new Promise((resolve) => setTimeout(resolve, 1100)); // 1s 租约已过�?
     const renewed = await renewTaskLeases([task.id], "wk-lease", 60);
     expect(renewed).toBe(1);
     const row = await prisma.task.findUnique({ where: { id: task.id } });
@@ -421,7 +424,7 @@ describe("worker execution", () => {
         status: "pending",
       },
     });
-    // 回拨 created_at 越过补跑宽限期（模拟死 worker 遗留的 pending）
+    // 回拨 created_at 越过补跑宽限期（模拟�?worker 遗留�?pending�?
     await prisma.$executeRaw`UPDATE task_execution SET created_at = DATE_SUB(NOW(), INTERVAL 60 SECOND) WHERE id = ${exec.id}`;
     const claimed = await claimDueTasks("wk-bu", 60, 10, true);
     const hit = claimed.find((c) => c.kind === "manual" && c.executionId === exec.id);
@@ -441,7 +444,7 @@ describe("worker execution", () => {
         hardDeadlineAt: new Date(Date.now() - 30_000),
       },
     });
-    // 模拟死 worker：task 租约早已过期
+    // 模拟�?worker：task 租约早已过期
     await prisma.task.update({
       where: { id: task.id },
       data: { claimedBy: "dead-worker", claimedUntil: new Date(Date.now() - 30_000) },
@@ -465,7 +468,7 @@ describe("worker execution", () => {
         attempt: 1,
         trigger: "scheduled",
         status: "running",
-        // 期限在未来：租约过期也不判死（旧实现此处会误杀）
+        // 期限在未来：租约过期也不判死（旧实现此处会误杀�?
         hardDeadlineAt: new Date(Date.now() + 60_000),
       },
     });
@@ -478,7 +481,7 @@ describe("worker execution", () => {
     expect(row?.status).toBe("running");
   });
 
-  it("signs task callback headers (scheduled → trigger 1, runId matches)", async () => {
+  it("signs task callback headers (scheduled �?trigger 1, runId matches)", async () => {
     const task = await createTestTask(tenantId, { taskType: "noop" });
     const outcome = await runTaskWithScheduledAt(
       taskFor(task.id, { url: `${baseUrl}/ok`, method: "POST", body: '{"a":1}' }),
@@ -492,7 +495,7 @@ describe("worker execution", () => {
     expect(headers["x-scheduled-signature"]).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
     expect(headers["x-execution-id"]).toBe(outcome.executionId);
     expect(headers["x-trigger-type"]).toBe("1");
-    // 对方口径验签：t.body 用实际收到的精确字节（含 POST body）
+    // 对方口径验签：t.body 用实际收到的精确字节（含 POST body�?
     const verdict = verifyWebhook(
       hit.body,
       headers["x-scheduled-signature"] as string,
@@ -535,7 +538,7 @@ describe("worker execution", () => {
       taskFor(
         task.id,
         { url: `${baseUrl}/retry` },
-        { maxAttempts: 2, retryDelayMs: 0, timeoutMs: 1000 },
+        { maxAttempts: 1, retryDelayMs: 0, timeoutMs: 1000 },
       ),
       new Date(),
       "scheduled",
