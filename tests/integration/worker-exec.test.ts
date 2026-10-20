@@ -285,7 +285,8 @@ describe("worker execution", () => {
     const advanced = await advanceMissedRuns();
     expect(advanced).toBeGreaterThan(0);
     const after = await prisma.taskExecution.count({ where: { taskId: task.id } });
-    expect(after).toBe(before); // 不执行，只推进
+    expect(after).toBe(before + 1); // 不执行；推进同时留下 missed/skipped 审计
+    expect(await prisma.taskExecution.count({ where: { taskId: task.id, trigger: "missed", status: "skipped" } })).toBe(1);
     const row = await prisma.task.findUnique({ where: { id: task.id } });
     expect(row?.nextRunAt ? row.nextRunAt.getTime() : 0).toBeGreaterThan(Date.now());
   });
@@ -376,16 +377,17 @@ describe("worker execution", () => {
   it("same-task parallel executions share one renewal entry by refcount (P0-2)", async () => {
     const task = await createTestTask(tenantId, { taskType: "noop" });
     const r = createRunner(2);
+    const tick = new Date();
     r.submit([
       {
         kind: "scheduled",
         task: taskFor(task.id, { url: `${baseUrl}/slow` }, { timeoutMs: 5000, maxAttempts: 1 }),
-        scheduledAt: new Date(),
+        scheduledAt: tick,
       },
       {
         kind: "scheduled",
         task: taskFor(task.id, { url: `${baseUrl}/ok` }, { timeoutMs: 5000, maxAttempts: 1 }),
-        scheduledAt: new Date(),
+        scheduledAt: new Date(tick.getTime() + 1),
       },
     ]);
     // 快的（/ok 即时）先跑完，慢的（/slow 3s）还在跑：幸存者不断续
@@ -447,7 +449,7 @@ describe("worker execution", () => {
     const handled = await reconcileOrphanExecutions();
     expect(handled).toBeGreaterThanOrEqual(1);
     const row = await prisma.taskExecution.findUnique({ where: { id: exec.id } });
-    expect(row?.status).toBe("failed");
+    expect(row?.status).toBe("interrupted");
     const taskAfter = await prisma.task.findUnique({ where: { id: task.id } });
     expect(taskAfter?.claimedBy).toBeNull();
     expect(taskAfter?.claimedUntil).toBeNull();

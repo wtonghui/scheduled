@@ -92,7 +92,15 @@ describe("success terminal persist failure (P0-5)", () => {
 
     // 终态事务恒失败（模拟 DB 抖动）；读路径不受影响
     const txError = Object.assign(new Error("transaction timeout"), { code: "P2034" });
-    vi.spyOn(prisma, "$transaction").mockRejectedValue(txError);
+    const transaction = prisma.$transaction.bind(prisma);
+    let transactionCount = 0;
+    vi.spyOn(prisma, "$transaction").mockImplementation((...args: any[]) => {
+      transactionCount += 1;
+      // The first transaction persists the durable execution and quota. Only
+      // terminal persistence fails in this scenario, after the HTTP effect.
+      if (transactionCount === 1) return (transaction as any)(...args);
+      return Promise.reject(txError);
+    });
 
     await expect(runTaskWithScheduledAt(def, new Date(), "scheduled")).rejects.toBeInstanceOf(
       FinalizePersistError,

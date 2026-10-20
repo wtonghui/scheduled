@@ -1112,6 +1112,7 @@ export async function cancelPendingExecutions(tenantId: string, taskId: string):
       "SELECT id FROM task WHERE id = ? AND tenant_id = ? FOR UPDATE", taskId, tenantId,
     );
     if (!locked.length) throw new AppError(404, "NOT_FOUND", "task not found");
+    await tx.$queryRawUnsafe("SELECT id FROM task_execution WHERE task_id = ? AND status = 'pending' FOR UPDATE", taskId);
     const refund = await tx.taskExecution.count({ where: {
       taskId, status: "pending", attempt: 1, trigger: { in: ["scheduled", "queued"] },
     } });

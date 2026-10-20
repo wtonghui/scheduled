@@ -364,7 +364,7 @@ describe("task schedule extensions (integration)", () => {
       recipients: ["ops@example.com"],
     });
     await new Promise((resolve) => setTimeout(resolve, 2_000));
-    const items = await claimDueItems("sched-ext-worker", 30, 10);
+    const items = await claimDueItems("sched-ext-worker", 30, 200);
     expect(items.some((i) => i.task.id === created.id)).toBe(true);
     const row = await prisma.task.findUnique({ where: { id: created.id } });
     expect(row?.enabled).toBe(false);

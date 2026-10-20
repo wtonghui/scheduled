@@ -626,6 +626,7 @@ export async function claimDueItems(
       }
       const claimToken = randomUUID();
       if (exec.trigger === "queued" || exec.trigger === "scheduled") {
+        await tx.$queryRaw`SELECT id FROM task WHERE id = ${exec.taskId} FOR UPDATE`;
         // 初筛（租约有效则等）+ 原子谓词双保险：写瞬间租约仍有效则认领失败，不抢跑
         const until = leaseUntil.get(exec.taskId);
         if (until != null && until > Date.now()) {

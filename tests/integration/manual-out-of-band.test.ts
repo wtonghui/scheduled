@@ -52,7 +52,7 @@ describe("manual out-of-band execution", () => {
     // 牌子没被碰：还是别人的
     expect((await prisma.task.findUnique({ where: { id: task.id } }))?.claimedBy).toBe("wk-other");
     expect((await prisma.taskExecution.findUnique({ where: { id: manual.id } }))?.status).toBe(
-      "running",
+      "pending",
     );
   });
 
@@ -107,7 +107,7 @@ describe("manual out-of-band execution", () => {
     try {
       await reconcileOrphanExecutions();
       expect((await prisma.taskExecution.findUnique({ where: { id: manual.id } }))?.status).toBe(
-        "failed",
+        "interrupted",
       );
     } finally {
       await prisma.workerLease.delete({ where: { instanceId: leaseId } }).catch(() => {});
@@ -137,7 +137,7 @@ describe("manual out-of-band execution", () => {
     });
     await reconcileOrphanExecutions();
     const row = await prisma.taskExecution.findUnique({ where: { id: manual.id } });
-    expect(row?.status).toBe("failed");
+    expect(row?.status).toBe("interrupted");
     // 结果未知 → 一律静默（发了就是发了，没发就是没发，不知道就不发）
     expect(row?.emailExpected).toBe(false);
     expect(row?.webhookExpected).toBe(false);
@@ -180,7 +180,8 @@ describe("manual out-of-band execution", () => {
     const manual = await taskService.runTaskNow(tenantId, task.id);
     await claimDueItems("wk-oob-snap", 30, 10);
     const exec = await prisma.taskExecution.findUnique({ where: { id: manual.id } });
-    expect(exec?.status).toBe("running");
+    expect(exec?.status).toBe("pending");
+    expect(exec?.claimToken).toBeTruthy();
     expect(exec?.notifySnapshot).toBeTruthy();
     const snap = exec?.notifySnapshot as Record<string, unknown>;
     expect(snap.tenantId).toBe(tenantId);
@@ -216,7 +217,7 @@ describe("manual out-of-band execution", () => {
     });
     await reconcileOrphanExecutions();
     const row = await prisma.taskExecution.findUnique({ where: { id: manual.id } });
-    expect(row?.status).toBe("failed");
+    expect(row?.status).toBe("interrupted");
     // 静默整定：不发
     expect(row?.emailExpected).toBe(false);
     expect(await prisma.emailLog.findUnique({ where: { runId: manual.id } })).toBeNull();
@@ -254,7 +255,7 @@ describe("manual out-of-band execution", () => {
     });
     await reconcileOrphanExecutions();
     const row = await prisma.taskExecution.findUnique({ where: { id: manual.id } });
-    expect(row?.status).toBe("failed");
+    expect(row?.status).toBe("interrupted");
     expect(row?.emailExpected).toBe(false);
     expect(await prisma.emailLog.findUnique({ where: { runId: manual.id } })).toBeNull();
   });

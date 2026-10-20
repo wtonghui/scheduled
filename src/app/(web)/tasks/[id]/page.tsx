@@ -192,6 +192,16 @@ export default function TaskDetailPage() {
     } catch (err) { setError(err instanceof ApiClientError ? err.message : String(err)); }
   };
 
+  const resolveInterrupted = async (executionId: string, status: "succeeded" | "failed") => {
+    const approved = await confirm({ title: `已核验下游结果为${status === "succeeded" ? "成功" : "失败"}？`, description: "仅在已查看下游实际结果后确认。本操作保留核验记录，不重发请求或业务通知。", confirmText: "确认核验结果", tone: "primary" });
+    if (!approved) return;
+    try {
+      await api.post(`/api/v1/executions/${executionId}/resolve`, { status, note: "操作者已在下游核验并确认实际结果" });
+      toast("核验结果已记录", "success");
+      await load();
+    } catch (err) { setError(err instanceof ApiClientError ? err.message : String(err)); }
+  };
+
   /** 配额复活：清零 + 重启用一次 PATCH 原子提交（version 锁防并发覆盖）。 */
   const reviveQuota = async () => {
     if (!task) return;
@@ -442,7 +452,13 @@ export default function TaskDetailPage() {
                 {executions.map((ex) => (
                   <tr key={ex.id} className="border-b border-line last:border-b-0">
                     <td className="px-4 py-2.5">
-                      <Badge tone={STATUS_TONE[ex.status] ?? "neutral"}>{ex.status}</Badge>
+                      <Badge tone={STATUS_TONE[ex.status] ?? "neutral"}>{ex.status === "interrupted" ? "已中断，结果未知" : ex.status}</Badge>
+                      {ex.status === "interrupted" && task.writable ? (
+                        <div className="mt-2 flex gap-2">
+                          <Button size="sm" variant="secondary" onClick={() => resolveInterrupted(ex.id, "succeeded")}>核验成功</Button>
+                          <Button size="sm" variant="secondary" onClick={() => resolveInterrupted(ex.id, "failed")}>核验失败</Button>
+                        </div>
+                      ) : null}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-xs text-text-muted">
                       {new Date(ex.scheduledAt).toLocaleString()}

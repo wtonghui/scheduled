@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
+import { AppError } from "@/lib/errors";
 
 /**
  * 执行记录查询（US4 可观测性）：严格按 tenant_id 隔离。
@@ -21,6 +22,25 @@ const EXECUTION_SELECT = {
 } satisfies Prisma.TaskExecutionSelect;
 
 type ExecutionRow = Prisma.TaskExecutionGetPayload<{ select: typeof EXECUTION_SELECT }>;
+
+/** An operator can confirm a downstream result; this never replays HTTP or emits business notifications. */
+export async function resolveInterruptedExecution(
+  tenantId: string, id: string, status: "succeeded" | "failed", note: string, actor: string,
+) {
+  if (!note.trim() || note.length > 2000) throw new AppError(400, "VALIDATION", "verification note is required (max 2000 characters)");
+  return prisma.$transaction(async (tx) => {
+    const run = await tx.taskExecution.findFirst({ where: { id, task: { tenantId } } });
+    if (!run) throw new AppError(404, "NOT_FOUND", "execution not found");
+    const updated = await tx.taskExecution.updateMany({ where: { id, status: "interrupted" }, data: {
+      status, error: {
+        class: "resolved_interruption", previous: run.error,
+        resolution: { status, note: note.trim(), actor, at: new Date().toISOString() },
+      } as Prisma.InputJsonValue,
+    } });
+    if (!updated.count) throw new AppError(409, "CONFLICT", "only interrupted executions can be resolved");
+    return tx.taskExecution.findUniqueOrThrow({ where: { id }, select: EXECUTION_SELECT });
+  });
+}
 
 /**
  * 附加 emailStatus：按 runId 批量关联 email_log 行状态，与实际投递同一口径（展示层不再自判）。

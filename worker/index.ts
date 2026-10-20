@@ -239,23 +239,25 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
     return;
   }
   shuttingDown = true;
-  metricsServer?.close();
-  logger.info({ signal }, "worker draining");
-  // 排空期间保持心跳/续租/维护循环：在途任务存活证据（租约+执行行期限）不因关机掐断，
-  // 其他实例的对账不会把"正在优雅排空的活任务"误判成孤儿（若超宽限则走 abort → 真实终态）
-  await prisma.workerLease
-    .update({
-      where: { instanceId: workerId },
-      data: { status: "draining" },
-    })
-    .catch(() => {});
-  // 超过宽限仍未排空 → 强杀在途执行（abort 后执行器抛错、快速终态）
+  const shutdownDeadline = Date.now() + config.SHUTDOWN_GRACE_MS;
+  const dispatchStopped = dispatcher.stop().catch((error) => logger.warn({ err: error }, "claim drain failed"));
   const forceAbort = setTimeout(() => {
     logger.warn("drain grace exceeded; aborting in-flight tasks");
     shutdownController.abort();
   }, config.SHUTDOWN_GRACE_MS);
-  await Promise.race([dispatcher.stop().catch((error) => logger.warn({ err: error }, "claim drain failed")), sleep(config.SHUTDOWN_GRACE_MS)]);
-  await runner.drain(config.SHUTDOWN_GRACE_MS + 2000);
+  metricsServer?.close();
+  logger.info({ signal }, "worker draining");
+  // 排空期间保持心跳/续租/维护循环：在途任务存活证据（租约+执行行期限）不因关机掐断，
+  // 其他实例的对账不会把"正在优雅排空的活任务"误判成孤儿（若超宽限则走 abort → 真实终态）
+  await Promise.race([prisma.workerLease
+    .update({
+      where: { instanceId: workerId },
+      data: { status: "draining" },
+    })
+    .catch(() => {}), sleep(1000)]);
+  // 超过宽限仍未排空 → 强杀在途执行（abort 后执行器抛错、快速终态）
+  await Promise.race([dispatchStopped, sleep(Math.max(0, shutdownDeadline - Date.now()))]);
+  await runner.drain(Math.max(0, shutdownDeadline - Date.now()) + 2000);
   clearTimeout(forceAbort);
   // 排空完成才停循环、断连——先掐证据再排水是旧实现的误杀根因，顺序已锁死
   if (heartbeatTimer) {

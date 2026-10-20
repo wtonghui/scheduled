@@ -617,6 +617,16 @@ export async function runTaskWithScheduledAt(
         );
         throw error;
       }
+      if (opts.externalSignal?.aborted) {
+        await prisma.taskExecution.updateMany({ where: { id: execution.id, status: "running" }, data: {
+          status: "interrupted", finishedAt: new Date(), durationMs: Date.now() - startedAt.getTime(),
+          error: { class: "shutdown", message: "worker stopped while request result was unknown; verify downstream before retrying" },
+          emailExpected: false, webhookExpected: false,
+        } });
+        taskRunsTotal.inc({ status: "interrupted" });
+        logger.warn({ task_id: task.id, execution_id: execution.id }, "shutdown interrupted execution; downstream result unknown");
+        return { executionId: execution.id, status: "interrupted" };
+      }
       const finishedAt = new Date();
       const terminal = terminalStatusOf(error);
       const errorJson = serializeError(error);
@@ -658,6 +668,7 @@ export async function runTaskWithScheduledAt(
         taskAttemptsTotal.inc({ status: terminal });
         const nextToken = randomUUID();
         const next = await prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM task WHERE id = ${task.id} FOR UPDATE`;
           const ended = await tx.taskExecution.updateMany({
           where: { id: execution.id, status: "running" },
           data: {
