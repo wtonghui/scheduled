@@ -20,15 +20,16 @@ async function fixture(name: string, logs: string, modern = false) {
   const record = { id: "failed-record", migration_name: name,
     checksum: createHash(modern ? "sha256" : "sha512").update(sql).digest("hex").slice(0, 64),
     finished_at: modern ? null : new Date(), logs, applied_steps_count: 0 };
+  const records = [record];
   const columns = name === ownerName
     ? [{ table_name: "task", column_name: "owner_token_id", data_type: "varchar", character_maximum_length: 191, is_nullable: "NO" }]
     : [attachmentColumn("email_log")];
   const indexes = [{ index_name: "task_owner_token_id_idx", column_name: "owner_token_id", seq_in_index: 1, non_unique: 1 }];
   const keys: Record<string, string>[] = [];
   let invalidOwners = 0;
-  const query = vi.fn(async (statement: string) => {
+  const query = vi.fn(async (statement: string, _params?: unknown[]) => {
     if (statement.includes("GET_LOCK")) return [[{ acquired: 1 }]];
-    if (statement.includes("SELECT migration_name")) return [[record]];
+    if (statement.includes("SELECT migration_name")) return [records];
     if (statement.includes("information_schema.COLUMNS")) return [columns];
     if (statement.includes("information_schema.STATISTICS")) return [indexes];
     if (statement.includes("information_schema.KEY_COLUMN_USAGE")) return [keys];
@@ -43,7 +44,7 @@ async function fixture(name: string, logs: string, modern = false) {
     }
     return [{ affectedRows: 1 }];
   });
-  return { directory, query, record, columns, indexes, keys, setInvalidOwners: (count: number) => { invalidOwners = count; } };
+  return { directory, query, record, records, columns, indexes, keys, setInvalidOwners: (count: number) => { invalidOwners = count; } };
 }
 
 it("recovers owner-token REFERENCES failure without replaying the backfill or ADD COLUMN", async () => {
@@ -133,4 +134,79 @@ it("application mode repairs owner history and indexes without requiring REFEREN
   await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).resolves.toBe(0);
   expect(query.mock.calls.some(([sql]) => sql.includes("ADD CONSTRAINT"))).toBe(false);
   expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(true);
+});
+
+const attachmentAlias = "202610191000000_add_email_attachment_filename";
+
+it("recovers duplicate failed attachment attempts after checking both columns, preserving every old row", async () => {
+  const { directory, query, record, records } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  records.push({ ...record, id: "failed-again" });
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  const retirements = query.mock.calls.filter(([sql]) => sql.includes("SET rolled_back_at"));
+  expect(retirements.map(([, params]) => params)).toEqual([["failed-record"], ["failed-again"]]);
+  expect(query.mock.calls.filter(([sql]) => sql.startsWith("INSERT INTO"))).toHaveLength(1);
+  expect(query.mock.calls.filter(([sql]) => sql.startsWith("ALTER TABLE"))).toHaveLength(1);
+});
+
+it("recognizes the confirmed extra-zero attachment name without renaming or deleting old records", async () => {
+  const { directory, query, record } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  record.migration_name = attachmentAlias;
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  const insertion = query.mock.calls.find(([sql]) => sql.startsWith("INSERT INTO"));
+  expect(insertion?.[1]?.[2]).toBe(attachmentName);
+  expect(record.migration_name).toBe(attachmentAlias);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("DELETE") || sql.includes("SET migration_name"))).toBe(false);
+});
+
+it("consolidates mixed alias and canonical success/failure rows only after verifying actual structure", async () => {
+  const { directory, query, record, records } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  record.migration_name = attachmentAlias;
+  records.push({ ...record, id: "prior-success", migration_name: attachmentName, logs: "", applied_steps_count: 1 });
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  expect(query.mock.calls.filter(([sql]) => sql.includes("SET rolled_back_at"))).toHaveLength(2);
+  expect(query.mock.calls.some(([sql]) => sql.includes("ADD COLUMN"))).toBe(true);
+});
+
+it("verifies successful duplicate records too instead of trusting a successful timestamp", async () => {
+  const { directory, query, record, records } = await fixture(attachmentName, "");
+  record.applied_steps_count = 1;
+  records.push({ ...record, id: "second-success" });
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  expect(query.mock.calls.some(([sql]) => sql.includes("ADD COLUMN"))).toBe(true);
+});
+
+it("checks every duplicate checksum, including a row that was not selected as the recovery candidate", async () => {
+  const { directory, query, record, records } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  records.push({ ...record, id: "drifted-attempt", checksum: "wrong" });
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/checksum/i);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE") || sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("does not accept arbitrary misspelled migration names", async () => {
+  const { directory, query, record } = await fixture(attachmentName, "");
+  record.migration_name = "2026101910000000_add_email_attachment_filename";
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/missing from this release/i);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
+});
+
+it("does not retire duplicate records if attachment column definitions conflict", async () => {
+  const { directory, query, record, records, columns } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  records.push({ ...record, id: "another-failure" });
+  columns[0].character_maximum_length = 32;
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/definition mismatch/i);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("rolls back the entire history consolidation when its success record cannot be inserted", async () => {
+  const { directory, query, record, records } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  record.migration_name = attachmentAlias;
+  records.push({ ...record, id: "another-failure" });
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string, params?: unknown[]) => {
+    if (sql.startsWith("INSERT INTO")) throw new Error("simulated history write failure");
+    return original(sql, params);
+  });
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/simulated history write failure/);
+  expect(query.mock.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true);
+  expect(query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(false);
 });
