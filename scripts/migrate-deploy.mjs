@@ -13,6 +13,14 @@ const normalizeRow = (row) => Object.fromEntries(Object.entries(row).map(([k, v]
 const isLegacyInitFailure = (row) => row.migration_name === "20260820072048_init"
   && row.finished_at && Number(row.applied_steps_count) === 0
   && /REFERENCES command denied to user/i.test(row.logs ?? "");
+const ownerMigration = "20260824015447_add_task_owner_token";
+const attachmentMigration = "20261019100000_add_email_attachment_filename";
+const recoveryKind = (row) => {
+  if (isLegacyInitFailure(row)) return "init";
+  if (row.migration_name === ownerMigration && /REFERENCES command denied/i.test(row.logs ?? "")) return "owner";
+  if (row.migration_name === attachmentMigration && /Duplicate column name ['`]?attachment_filename/i.test(row.logs ?? "")) return "attachment";
+  return null;
+};
 
 // Only the original init has all CREATE TABLE statements before its FK statements.
 // Never replay its CREATE TABLE section against a database containing user data.
@@ -33,6 +41,11 @@ async function recoverLegacyInit(conn, { name, sql, previous }) {
       if (!columns.has(`${table}.${column}`)) throw new Error(`cannot recover ${name}: missing base column ${table}.${column}`);
     }
   }
+  await ensureForeignKeys(conn, keys, name);
+  await resolveRecoveredMigration(conn, { name, sql, previous });
+}
+
+async function ensureForeignKeys(conn, keys, name) {
   const readKeys = async () => {
     const [rows] = await conn.query(`SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME,
       k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE
@@ -66,6 +79,9 @@ async function recoverLegacyInit(conn, { name, sql, previous }) {
   if (keys.some((key) => !verified.some((actual) => matches(key, actual)))) {
     throw new Error(`cannot recover ${name}: foreign key verification failed; migration history unchanged`);
   }
+}
+
+async function resolveRecoveredMigration(conn, { name, sql, previous }) {
   // Keep the original error record, following Prisma resolve's append-only model.
   // DDL commits independently; if this transaction fails, another run checks the FKs again.
   await conn.query("START TRANSACTION");
@@ -75,6 +91,61 @@ async function recoverLegacyInit(conn, { name, sql, previous }) {
     await conn.query("COMMIT");
   } catch (error) { await conn.query("ROLLBACK"); throw error; }
   console.log(`[migrate] recovered ${name}; original failure retained in migration history`);
+}
+
+async function readColumns(conn) {
+  const [rows] = await conn.query(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE
+    FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()`);
+  return rows.map(normalizeRow);
+}
+
+function matchesVarchar(column, nullable) {
+  return column && String(column.data_type).toLowerCase() === "varchar"
+    && Number(column.character_maximum_length) === 191 && column.is_nullable === nullable;
+}
+
+async function recoverOwner(conn, migration) {
+  const columns = await readColumns(conn);
+  const owner = columns.find((c) => c.table_name === "task" && c.column_name === "owner_token_id");
+  if (!matchesVarchar(owner, "NO")) throw new Error("cannot recover owner_token_id: missing column or definition mismatch; existing task ownership was not changed");
+  // The old backfill assigned the globally earliest token. Never repeat it or
+  // silently move ownership across tenants when repairing a failed FK.
+  const [invalid] = await conn.query(`SELECT COUNT(*) AS invalid_count FROM task t
+    LEFT JOIN api_token a ON a.id = t.owner_token_id
+    WHERE a.id IS NULL OR a.tenant_id <> t.tenant_id`);
+  if (Number(normalizeRow(invalid[0]).invalid_count) !== 0) {
+    throw new Error("cannot recover owner migration: invalid or cross-tenant owner references; resolve task ownership explicitly before retrying");
+  }
+  const [rawIndexes] = await conn.query(`SELECT INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX, NON_UNIQUE
+    FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task'`);
+  const index = rawIndexes.map(normalizeRow).filter((i) => i.index_name === "task_owner_token_id_idx");
+  if (index.length && (index.length !== 1 || index[0].column_name !== "owner_token_id"
+    || Number(index[0].seq_in_index) !== 1 || Number(index[0].non_unique) !== 1)) {
+    throw new Error("cannot recover owner migration: index task_owner_token_id_idx definition mismatch");
+  }
+  if (!index.length) await conn.query("CREATE INDEX `task_owner_token_id_idx` ON `task`(`owner_token_id`)");
+  await ensureForeignKeys(conn, [{
+    statement: "ALTER TABLE `task` ADD CONSTRAINT `task_owner_token_id_fkey` FOREIGN KEY (`owner_token_id`) REFERENCES `api_token`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE;",
+    table_name: "task", constraint_name: "task_owner_token_id_fkey", column_name: "owner_token_id",
+    referenced_table_name: "api_token", referenced_column_name: "id", delete_rule: "RESTRICT", update_rule: "CASCADE",
+  }], migration.name);
+  await resolveRecoveredMigration(conn, migration);
+}
+
+async function ensureAttachmentColumns(conn) {
+  const tables = ["email_log", "email_log_archive"];
+  const columns = await readColumns(conn);
+  const find = (rows, table) => rows.find((c) => c.table_name === table && c.column_name === "attachment_filename");
+  // Validate both tables before executing DDL on either one.
+  for (const table of tables) {
+    const column = find(columns, table);
+    if (column && !matchesVarchar(column, "YES")) throw new Error(`${table}.attachment_filename definition mismatch; expected nullable VARCHAR(191)`);
+  }
+  for (const table of tables) {
+    if (!find(columns, table)) await conn.query(`ALTER TABLE \`${table}\` ADD COLUMN \`attachment_filename\` VARCHAR(191) NULL`);
+  }
+  const verified = await readColumns(conn);
+  if (tables.some((table) => !matchesVarchar(find(verified, table), "YES"))) throw new Error("attachment_filename verification failed; migration history unchanged");
 }
 
 export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "strict" } = {}) {
@@ -95,7 +166,7 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       const row = normalizeRow(source);
       // Prisma baselines/resolve may have 0 steps. That counter is deprecated.
       // Keep checking logs because the old JS runner set finished_at even on failure.
-      if ((!row.finished_at || row.logs) && !isLegacyInitFailure(row)
+      if ((!row.finished_at || row.logs) && !recoveryKind(row)
         && !(historyMode === "legacy" && row.finished_at)) {
         throw new Error(`failed or unfinished migration ${row.migration_name}; inspect and explicitly resolve before deployment`);
       }
@@ -123,15 +194,21 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       // records use a distinct checksum. Never hide failures from the new runner.
       if (historyMode === "legacy" && previous.finished_at && previous.checksum === legacyChecksum(sql)) {
         legacySkipped.add(name);
-      } else if (!isLegacyInitFailure(previous)) {
+      } else if (!recoveryKind(previous)) {
         throw new Error(`failed or unfinished migration ${name}; inspect and explicitly resolve before deployment`);
       }
     }
     for (const migration of migrations) {
       if (legacySkipped.has(migration.name)) {
         console.warn(`[migrate] legacy mode: skipping recorded historical failure ${migration.name}; original error record preserved, missing foreign keys are NOT repaired`);
-      } else if (migration.previous && isLegacyInitFailure(migration.previous)) {
-        await recoverLegacyInit(conn, migration);
+      } else if (migration.previous) {
+        const kind = recoveryKind(migration.previous);
+        if (kind === "init") await recoverLegacyInit(conn, migration);
+        if (kind === "owner") await recoverOwner(conn, migration);
+        if (kind === "attachment") {
+          await ensureAttachmentColumns(conn);
+          await resolveRecoveredMigration(conn, migration);
+        }
       }
     }
     let applied = 0;
@@ -141,7 +218,8 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       console.log(`[migrate] applying ${name} ...`);
       await conn.query("INSERT INTO `_prisma_migrations` (id, checksum, migration_name, applied_steps_count) VALUES (?, ?, ?, 0)", [id, checksum(sql), name]);
       try {
-        await conn.query(sql);
+        if (name === attachmentMigration) await ensureAttachmentColumns(conn);
+        else await conn.query(sql);
         await conn.query("UPDATE `_prisma_migrations` SET finished_at = CURRENT_TIMESTAMP(3), applied_steps_count = 1 WHERE id = ?", [id]);
         applied += 1;
       } catch (error) {

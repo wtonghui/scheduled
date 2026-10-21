@@ -100,3 +100,30 @@ it("rejects incompatible attachment columns before attempting other schema chang
   await expect(applyMigrations({ query }, directory)).rejects.toThrow(/attachment_filename.*mismatch/i);
   expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE") || sql.includes("SET rolled_back_at"))).toBe(false);
 });
+
+it("does not raise a duplicate-column error on a fresh attachment history when the live column already exists", async () => {
+  const { directory, query } = await fixture(attachmentName, "unused");
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string) => sql.includes("SELECT migration_name") ? [[]] : original(sql));
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(1);
+  expect(query.mock.calls.some(([sql]) => sql === "ALTER TABLE `email_log` ADD COLUMN `attachment_filename` VARCHAR(191) NULL")).toBe(false);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("keeps attachment history unresolved if adding the archive column fails", async () => {
+  const { directory, query } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string) => {
+    if (sql.startsWith("ALTER TABLE")) throw new Error("ALTER command denied");
+    return original(sql);
+  });
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/ALTER command denied/);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("rejects an incompatible owner index without rewriting it", async () => {
+  const { directory, query, indexes } = await fixture(ownerName, "REFERENCES command denied to user hxagent");
+  indexes[0].column_name = "tenant_id";
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/index.*mismatch/i);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE") || sql.startsWith("CREATE INDEX"))).toBe(false);
+});
