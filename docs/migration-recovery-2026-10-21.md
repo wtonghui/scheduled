@@ -1,5 +1,9 @@
 # 三条历史迁移错误的恢复
 
+当前部署入口已按要求暂时恢复默认 `original` 检查；本文件描述的严格恢复版本仍保留。
+旧方式启动和备份位置见 [恢复最初检查逻辑](migration-original-mode-2026-10-21.md)。
+需要本文件的结构验证和历史恢复时，必须明确设置 `MIGRATION_HISTORY_MODE=strict`。
+
 适用日志：初始化迁移的 `REFERENCES ... tenant`、任务归属迁移的
 `REFERENCES ... api_token/apitoken`、附件迁移的 `Duplicate column name 'attachment_filename'`。
 修复代码不代表线上数据库已经恢复；需要在目标数据库执行下面的迁移步骤。
