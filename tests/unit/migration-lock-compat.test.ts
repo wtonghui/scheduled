@@ -21,7 +21,7 @@ async function fixture() {
   await mkdir(join(directory, "001"));
   await writeFile(join(directory, "001", "migration.sql"), "CREATE TABLE compatibility_probe (id INT);");
   const lock = Object.assign(new EventEmitter(), {
-    query: vi.fn(async (sql: string) => {
+    query: vi.fn(async (sql: string, _params?: unknown[]) => {
       if (sql.includes("VERSION()")) return [[{ version: "5.7.25-OceanBase-v4.2.1.8" }]];
       return sql.includes("FOR UPDATE") ? [[{ lock_name: "scheduled:migrations" }]] : [{ affectedRows: 1 }];
     }),
@@ -31,7 +31,7 @@ async function fixture() {
   const conn = {
     connection: { config: { host: "test", user: "limited", database: "fixture", password: "not-logged" } },
     destroy: vi.fn(),
-    query: vi.fn(async (sql: string) => {
+    query: vi.fn(async (sql: string, _params?: unknown[]) => {
       if (sql.includes("GET_LOCK")) throw Object.assign(new Error("FUNCTION GET_LOCK does not exist"), { code: "ER_SP_DOES_NOT_EXIST", errno: 1305 });
       if (sql.startsWith("SHOW COLLATION")) return [[{ Collation: "utf8mb4_unicode_ci" }]];
       if (sql.includes("SELECT migration_name")) return [[]];
@@ -210,4 +210,20 @@ it.each(["original", "strict", "legacy"])("adapts %s DDL to OceanBase's availabl
   const digest = createHash("sha256").update(sql).digest("hex");
   const historyInsert = conn.query.mock.calls.find(([statement]) => statement.startsWith("INSERT INTO `_prisma_migrations`"));
   expect(historyInsert?.[1]?.[1]).toBe(digest);
+});
+
+it("fails before history or schema writes if neither migration collation is supported", async () => {
+  const { directory, conn, lock } = await fixture();
+  const query = conn.query.getMockImplementation()!;
+  conn.query.mockImplementation(async (sql: string) => sql.startsWith("SHOW COLLATION") ? [[]] : query(sql));
+  await expect(applyMigrations(conn, directory)).rejects.toThrow(/no supported migration collation/);
+  expect(conn.query.mock.calls.some(([sql]) => /^(CREATE|INSERT|UPDATE)/.test(sql))).toBe(false);
+  expect(lock.end).toHaveBeenCalledOnce();
+});
+
+it("recognizes uppercase OceanBase collation metadata", async () => {
+  const { directory, conn } = await fixture();
+  const query = conn.query.getMockImplementation()!;
+  conn.query.mockImplementation(async (sql: string) => sql.startsWith("SHOW COLLATION") ? [[{ COLLATION: "utf8mb4_unicode_ci" }]] : query(sql));
+  await expect(applyMigrations(conn, directory)).resolves.toBe(1);
 });

@@ -4,6 +4,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createConnection } from "mysql2/promise";
 import { acquireMigrationLock } from "./migration-lock.mjs";
+import { migrationCollation } from "./migration-collation.mjs";
 
 // Shared SQL execution helpers; validation/recovery behavior remains preserved here.
 export { migrationSql, ensureAttachmentColumns };
@@ -17,7 +18,8 @@ const isLegacyInitFailure = (row) => row.migration_name === "20260820072048_init
   && /REFERENCES command denied to user/i.test(row.logs ?? "");
 const foreignKeyPattern = () => /ALTER TABLE `([^`]+)` ADD CONSTRAINT `([^`]+)` FOREIGN KEY \(`([^`]+)`\) REFERENCES `([^`]+)`\(`([^`]+)`\) ON DELETE (RESTRICT|CASCADE) ON UPDATE (CASCADE);/g;
 
-function migrationSql(sql, foreignKeyMode) {
+function migrationSql(sql, foreignKeyMode, collation = "utf8mb4_unicode_ci") {
+  sql = sql.replace(/\bCOLLATE\s+utf8mb4_unicode_ci\b/gi, `COLLATE ${collation}`);
   if (foreignKeyMode === "database") return sql;
   const result = sql.replace(foreignKeyPattern(), "");
   const statements = result.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, "");
@@ -182,13 +184,14 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
   if (!["database", "application"].includes(foreignKeyMode)) throw new Error(`invalid foreign-key mode: ${foreignKeyMode}; expected database or application`);
   const lock = await acquireMigrationLock(conn);
   try {
+    const collation = await migrationCollation(conn);
     await conn.query(`CREATE TABLE IF NOT EXISTS \`_prisma_migrations\` (
       id VARCHAR(36) NOT NULL PRIMARY KEY, checksum VARCHAR(64) NOT NULL,
       finished_at DATETIME(3) NULL, migration_name VARCHAR(255) NOT NULL,
       logs TEXT NULL, rolled_back_at DATETIME(3) NULL,
       started_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       applied_steps_count INTEGER UNSIGNED NOT NULL DEFAULT 0
-    ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+    ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE ${collation}`);
     const [rows] = await conn.query("SELECT migration_name, id, checksum, finished_at, logs, applied_steps_count FROM `_prisma_migrations` WHERE rolled_back_at IS NULL");
     const history = new Map();
     for (const source of rows) {
@@ -222,7 +225,7 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
         throw new Error(`multiple active migration records for ${name}; contains unsupported history, inspect before deployment`);
       }
       // Validate unsupported DDL before any historical repair or new migration.
-      migrations.push({ name, sql, previous, previousRows, needsConsolidation, executableSql: migrationSql(sql, foreignKeyMode) });
+      migrations.push({ name, sql, previous, previousRows, needsConsolidation, executableSql: migrationSql(sql, foreignKeyMode, collation) });
     }
     for (const name of history.keys()) {
       if (!names.includes(name)) throw new Error(`applied migration ${name} is missing from this release`);

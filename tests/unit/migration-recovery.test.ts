@@ -28,6 +28,7 @@ async function fixture(name: string, logs: string, modern = false) {
   const keys: Record<string, string>[] = [];
   let invalidOwners = 0;
   const query = vi.fn(async (statement: string, _params?: unknown[]) => {
+    if (statement.startsWith("SHOW COLLATION")) return [[{ Collation: "utf8mb4_unicode_ci" }]];
     if (statement.includes("GET_LOCK")) return [[{ acquired: 1 }]];
     if (statement.includes("SELECT migration_name")) return [records];
     if (statement.includes("information_schema.COLUMNS")) return [columns];

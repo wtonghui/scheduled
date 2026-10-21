@@ -13,6 +13,7 @@ async function fixture(history: unknown[]) {
   await mkdir(join(directory, "001"));
   await writeFile(join(directory, "001", "migration.sql"), "SELECT 42;");
   const query = vi.fn(async (sql: string) => {
+    if (sql.startsWith("SHOW COLLATION")) return [[{ Collation: "utf8mb4_unicode_ci" }]];
     if (sql.includes("GET_LOCK")) return [[{ acquired: 1 }]];
     if (sql.includes("SELECT migration_name")) return [history];
     return [{ affectedRows: 1 }];
@@ -31,6 +32,7 @@ it("blocks historical SQL drift", async () => {
 it("releases the deployment lock after a SQL failure and leaves the migration unfinished", async () => {
   const { directory, query } = await fixture([]);
   query.mockImplementation(async (sql: string) => {
+    if (sql.startsWith("SHOW COLLATION")) return [[{ Collation: "utf8mb4_unicode_ci" }]];
     if (sql.includes("GET_LOCK")) return [[{ acquired: 1 }]];
     if (sql.includes("SELECT migration_name")) return [[]];
     if (sql === "SELECT 42;") throw new Error("DDL failed");
@@ -71,6 +73,7 @@ async function legacyInit() {
     }));
   const existing = foreignKeys.slice(0, 1); // An earlier manual repair already added one FK.
   query.mockImplementation(async (statement: string) => {
+    if (statement.startsWith("SHOW COLLATION")) return [[{ Collation: "utf8mb4_unicode_ci" }]];
     if (statement.includes("GET_LOCK")) return [[{ acquired: 1 }]];
     if (statement.includes("FROM `_prisma_migrations`")) return [records];
     if (statement.includes("information_schema.COLUMNS")) return [columns];

@@ -14,6 +14,7 @@ async function fixture(history: Array<Record<string, unknown>>) {
     await writeFile(join(directory, name, "migration.sql"), sql);
   }
   const query = vi.fn(async (sql: string, params?: unknown[]) => {
+    if (sql.startsWith("SHOW COLLATION")) return [[{ Collation: "utf8mb4_unicode_ci" }]];
     if (sql.includes("GET_LOCK")) return [[{ acquired: 1 }]];
     if (sql.includes("SELECT migration_name")) return [history];
     if (sql.startsWith("INSERT INTO")) history.push({ migration_name: params?.[2] });
