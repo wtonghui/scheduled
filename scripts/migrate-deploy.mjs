@@ -3,10 +3,10 @@ import { readFile, readdir } from "node:fs/promises";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createConnection } from "mysql2/promise";
+import { acquireMigrationLock } from "./migration-lock.mjs";
 import { applyMigrations as applyValidatedMigrations, migrationSql, ensureAttachmentColumns } from "./migrate-deploy-validated.mjs";
 
 const migrationsDirectory = join(dirname(fileURLToPath(import.meta.url)), "..", "prisma", "migrations");
-const lockName = "scheduled:migrations";
 const attachmentMigration = "20261019100000_add_email_attachment_filename";
 
 export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "original", foreignKeyMode = "database" } = {}) {
@@ -14,8 +14,7 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
   if (!["database", "application"].includes(foreignKeyMode)) throw new Error(`invalid foreign-key mode: ${foreignKeyMode}; expected database or application`);
   if (historyMode !== "original") return applyValidatedMigrations(conn, directory, { historyMode, foreignKeyMode });
 
-  const [lock] = await conn.query("SELECT GET_LOCK(?, 30) AS acquired", [lockName]);
-  if (Number(lock[0]?.acquired ?? lock[0]?.ACQUIRED) !== 1) throw new Error("could not acquire migration deployment lock");
+  const lock = await acquireMigrationLock(conn);
   try {
     await conn.query(`CREATE TABLE IF NOT EXISTS \`_prisma_migrations\` (
       id VARCHAR(36) NOT NULL PRIMARY KEY, checksum VARCHAR(64) NOT NULL,
@@ -55,8 +54,9 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
         throw error;
       }
     }
+    lock.assertHeld();
     return applied;
-  } finally { await conn.query("SELECT RELEASE_LOCK(?)", [lockName]); }
+  } finally { await lock.release(); }
 }
 
 async function main() {

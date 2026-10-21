@@ -21,7 +21,10 @@ async function fixture() {
   await mkdir(join(directory, "001"));
   await writeFile(join(directory, "001", "migration.sql"), "CREATE TABLE compatibility_probe (id INT);");
   const lock = Object.assign(new EventEmitter(), {
-    query: vi.fn(async (sql: string) => sql.includes("FOR UPDATE") ? [[{ lock_name: "scheduled:migrations" }]] : [{ affectedRows: 1 }]),
+    query: vi.fn(async (sql: string) => {
+      if (sql.includes("VERSION()")) return [[{ version: "5.7.25-OceanBase-v4.2.1.8" }]];
+      return sql.includes("FOR UPDATE") ? [[{ lock_name: "scheduled:migrations" }]] : [{ affectedRows: 1 }];
+    }),
     end: vi.fn(async () => {}), destroy: vi.fn(),
   });
   mocks.connect.mockResolvedValue(lock);
@@ -46,6 +49,8 @@ it.each(["original", "strict", "legacy"])("runs %s migrations when OceanBase has
   expect(conn.query.mock.calls.some(([sql]) => sql.includes("RELEASE_LOCK"))).toBe(false);
   expect(lock.query.mock.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true);
   expect(lock.end).toHaveBeenCalledOnce();
+  expect(lock.query.mock.calls.some(([sql]) => sql === "SET SESSION ob_trx_timeout = 86400000000")).toBe(true);
+  expect(lock.query.mock.calls.some(([sql]) => sql.includes("SET GLOBAL"))).toBe(false);
 });
 
 it("does not treat a permission error as an unsupported-function error", async () => {
@@ -93,4 +98,96 @@ it("aborts the migration connection if the dedicated lock connection fails", asy
   });
   await expect(applyMigrations(conn, directory)).rejects.toThrow();
   expect(conn.destroy).toHaveBeenCalledOnce();
+});
+
+it("does not fall back when a native named lock is busy", async () => {
+  const { directory, conn } = await fixture();
+  conn.query.mockResolvedValue([[{ acquired: 0 }]]);
+  await expect(applyMigrations(conn, directory)).rejects.toThrow(/could not acquire/);
+  expect(mocks.connect).not.toHaveBeenCalled();
+});
+
+it("fails before SQL if a separate connection cannot be opened", async () => {
+  const { directory, conn } = await fixture();
+  mocks.connect.mockRejectedValue(new Error("lock connection denied"));
+  await expect(applyMigrations(conn, directory)).rejects.toThrow("lock connection denied");
+  expect(conn.query.mock.calls.some(([sql]) => sql.includes("compatibility_probe"))).toBe(false);
+});
+
+it("does not run without a verifiably locked row", async () => {
+  const { directory, conn, lock } = await fixture();
+  const query = lock.query.getMockImplementation()!;
+  lock.query.mockImplementation(async (sql: string) => sql.includes("FOR UPDATE") ? [[]] : query(sql));
+  await expect(applyMigrations(conn, directory)).rejects.toThrow(/lock row is missing/);
+  expect(lock.end).toHaveBeenCalledOnce();
+});
+
+it("detects a server-side lock transaction timeout during a long migration", async () => {
+  const { directory, conn, lock } = await fixture();
+  vi.useFakeTimers();
+  const lockQuery = lock.query.getMockImplementation()!;
+  let reads = 0;
+  lock.query.mockImplementation(async (sql: string) => {
+    if (sql.includes("FOR UPDATE") && ++reads > 1) throw new Error("Transaction is timeout");
+    return lockQuery(sql);
+  });
+  const query = conn.query.getMockImplementation()!;
+  conn.query.mockImplementation(async (sql: string) => {
+    if (sql.includes("compatibility_probe")) await vi.advanceTimersByTimeAsync(5000);
+    return query(sql);
+  });
+  await expect(applyMigrations(conn, directory)).rejects.toThrow(/lock lost.*transaction is timeout/i);
+  expect(conn.destroy).toHaveBeenCalledOnce();
+  expect(lock.end).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("keeps the locking transaction active while a long DDL runs on the migration connection", async () => {
+  const { directory, conn, lock } = await fixture();
+  vi.useFakeTimers();
+  const query = conn.query.getMockImplementation()!;
+  conn.query.mockImplementation(async (sql: string) => {
+    if (sql.includes("compatibility_probe")) await vi.advanceTimersByTimeAsync(15000);
+    return query(sql);
+  });
+  await expect(applyMigrations(conn, directory)).resolves.toBe(1);
+  expect(lock.query.mock.calls.filter(([sql]) => sql.includes("FOR UPDATE"))).toHaveLength(4);
+  expect(conn.destroy).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("closes a failed cleanup connection and aborts on unexpected connection end", async () => {
+  const { directory, conn, lock } = await fixture();
+  const query = conn.query.getMockImplementation()!;
+  conn.query.mockImplementation(async (sql: string) => {
+    if (sql.includes("compatibility_probe")) lock.emit("end");
+    return query(sql);
+  });
+  lock.end.mockRejectedValue(new Error("close failed"));
+  await expect(applyMigrations(conn, directory)).rejects.toThrow(/lock lost/);
+  expect(conn.destroy).toHaveBeenCalledOnce();
+  expect(lock.destroy).toHaveBeenCalledOnce();
+});
+
+it("keeps native MySQL advisory locks when available", async () => {
+  const { directory, conn } = await fixture();
+  const query = conn.query.getMockImplementation()!;
+  conn.query.mockImplementation(async (sql: string) => sql.includes("GET_LOCK") ? [[{ ACQUIRED: 1 }]] : query(sql));
+  await expect(applyMigrations(conn, directory)).resolves.toBe(1);
+  expect(mocks.connect).not.toHaveBeenCalled();
+  expect(conn.query.mock.calls.some(([sql]) => sql.includes("RELEASE_LOCK"))).toBe(true);
+});
+
+it("rejects fallback when the authenticated connection cannot be cloned", async () => {
+  const { directory, conn } = await fixture();
+  await expect(applyMigrations({ query: conn.query }, directory)).rejects.toThrow(/configuration unavailable/);
+  expect(mocks.connect).not.toHaveBeenCalled();
+});
+
+it("uses MySQL session timeout settings on a non-OceanBase fallback connection", async () => {
+  const { directory, conn, lock } = await fixture();
+  const query = lock.query.getMockImplementation()!;
+  lock.query.mockImplementation(async (sql: string) => sql.includes("VERSION()") ? [[{ version: "8.0.44" }]] : query(sql));
+  await expect(applyMigrations(conn, directory)).resolves.toBe(1);
+  expect(lock.query.mock.calls.some(([sql]) => sql === "SET SESSION innodb_lock_wait_timeout = 30")).toBe(true);
 });
