@@ -182,3 +182,51 @@ it("accepts uppercase metadata field names from database drivers", async () => {
   });
   await expect(applyMigrations({ query }, directory)).resolves.toBe(1);
 });
+
+it("legacy mode skips old JS failure records but still executes unrecorded migrations", async () => {
+  const history = [{ migration_name: "001",
+    checksum: createHash("sha512").update("SELECT 42;").digest("hex").slice(0, 64),
+    finished_at: new Date(), logs: "REFERENCES command denied to user hxagent", applied_steps_count: 0 }];
+  const { directory, query } = await fixture(history);
+  await mkdir(join(directory, "002"));
+  await writeFile(join(directory, "002", "migration.sql"), "SELECT 43;");
+  await expect(applyMigrations({ query }, directory, { historyMode: "legacy" })).resolves.toBe(1);
+  expect(query.mock.calls.some(([sql]) => sql === "SELECT 42;")).toBe(false);
+  expect(query.mock.calls.some(([sql]) => sql === "SELECT 43;")).toBe(true);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("legacy mode also skips init recovery and leaves foreign keys and failed history unchanged", async () => {
+  const { directory, query } = await legacyInit();
+  await expect(applyMigrations({ query }, directory, { historyMode: "legacy" })).resolves.toBe(1);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("legacy mode cannot skip a failed migration written by the new runner", async () => {
+  const { directory, query } = await fixture([{ migration_name: "001",
+    checksum: createHash("sha256").update("SELECT 42;").digest("hex"),
+    finished_at: null, logs: "DDL failed", applied_steps_count: 0 }]);
+  await expect(applyMigrations({ query }, directory, { historyMode: "legacy" })).rejects.toThrow(/failed|unfinished/i);
+});
+
+it("legacy mode still blocks drift in old historical SQL", async () => {
+  const { directory, query } = await fixture([{ migration_name: "001", checksum: "changed",
+    finished_at: new Date(), logs: "DDL failed", applied_steps_count: 0 }]);
+  await expect(applyMigrations({ query }, directory, { historyMode: "legacy" })).rejects.toThrow(/checksum/i);
+});
+
+it("legacy mode still fails when a newly executed migration fails", async () => {
+  const { directory, query } = await fixture([]);
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string) => {
+    if (sql === "SELECT 42;") throw new Error("new DDL failed");
+    return original(sql);
+  });
+  await expect(applyMigrations({ query }, directory, { historyMode: "legacy" })).rejects.toThrow(/new DDL failed/);
+});
+
+it("rejects unknown history modes instead of silently choosing a migration policy", async () => {
+  const { directory, query } = await fixture([]);
+  await expect(applyMigrations({ query }, directory, { historyMode: "legcy" })).rejects.toThrow(/history.*mode/i);
+});
