@@ -130,3 +130,55 @@ it("rejects an existing named foreign key pointing to the wrong column", async (
   await expect(applyMigrations({ query }, directory)).rejects.toThrow(/foreign key.*mismatch/i);
   expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
 });
+
+it("resumes after a partial FK repair without replaying the already added constraints", async () => {
+  const { directory, query, foreignKeys, existing } = await legacyInit();
+  const original = query.getMockImplementation()!;
+  let failed = false;
+  query.mockImplementation(async (sql: string) => {
+    if (sql === foreignKeys[2].statement && !failed) { failed = true; throw new Error("connection lost"); }
+    return original(sql);
+  });
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/connection lost/);
+  expect(existing).toHaveLength(2);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+  query.mockClear();
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(1);
+  expect(query.mock.calls.some(([sql]) => sql === foreignKeys[1].statement)).toBe(false);
+});
+
+it("does not mark the migration successful when FK verification fails", async () => {
+  const { directory, query } = await legacyInit();
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string) => sql.startsWith("ALTER TABLE")
+    ? [{ affectedRows: 1 }] : original(sql));
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/verification failed/i);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("rolls back history resolution if the replacement success record cannot be inserted", async () => {
+  const { directory, query } = await legacyInit();
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string) => {
+    if (sql.startsWith("INSERT INTO")) throw new Error("history insert failed");
+    return original(sql);
+  });
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/history insert failed/);
+  const statements = query.mock.calls.map(([sql]) => sql);
+  expect(statements).toContain("ROLLBACK");
+  expect(statements).not.toContain("COMMIT");
+  expect(statements.some((sql) => sql.includes("RELEASE_LOCK"))).toBe(true);
+});
+
+it("accepts uppercase metadata field names from database drivers", async () => {
+  const { directory, query } = await legacyInit();
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string) => {
+    const result = await original(sql);
+    if (sql.includes("information_schema.")) {
+      return [result[0].map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key.toUpperCase(), value])))];
+    }
+    return result;
+  });
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(1);
+});

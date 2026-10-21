@@ -9,6 +9,73 @@ const lockName = "scheduled:migrations";
 const checksum = (sql) => createHash("sha256").update(sql).digest("hex");
 // Existing releases used this digest. Validate it before allowing a transition.
 const legacyChecksum = (sql) => createHash("sha512").update(sql).digest("hex").slice(0, 64);
+const normalizeRow = (row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k.toLowerCase(), v]));
+const isLegacyInitFailure = (row) => row.migration_name === "20260820072048_init"
+  && row.finished_at && Number(row.applied_steps_count) === 0
+  && /REFERENCES command denied to user/i.test(row.logs ?? "");
+
+// Only the original init has all CREATE TABLE statements before its FK statements.
+// Never replay its CREATE TABLE section against a database containing user data.
+async function recoverLegacyInit(conn, { name, sql, previous }) {
+  if (previous.checksum !== legacyChecksum(sql)) throw new Error(`cannot automatically recover non-legacy migration ${name}`);
+  const tables = [...sql.matchAll(/CREATE TABLE `([^`]+)` \(([\s\S]*?)\) DEFAULT/g)];
+  const keys = [...sql.matchAll(/ALTER TABLE `([^`]+)` ADD CONSTRAINT `([^`]+)` FOREIGN KEY \(`([^`]+)`\) REFERENCES `([^`]+)`\(`([^`]+)`\) ON DELETE (RESTRICT|CASCADE) ON UPDATE (CASCADE);/g)]
+    .map(([statement, table, constraint, column, parent, parentColumn, onDelete, onUpdate]) => ({
+      statement, table_name: table, constraint_name: constraint, column_name: column,
+      referenced_table_name: parent, referenced_column_name: parentColumn,
+      delete_rule: onDelete, update_rule: onUpdate,
+    }));
+  if (tables.length !== 7 || keys.length !== 7) throw new Error(`unexpected init SQL layout for ${name}`);
+  const [rawColumns] = await conn.query(`SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()`);
+  const columns = new Set(rawColumns.map(normalizeRow).map((r) => `${r.table_name}.${r.column_name}`));
+  for (const [, table, body] of tables) {
+    for (const [, column] of body.matchAll(/^\s+`([^`]+)` /gm)) {
+      if (!columns.has(`${table}.${column}`)) throw new Error(`cannot recover ${name}: missing base column ${table}.${column}`);
+    }
+  }
+  const readKeys = async () => {
+    const [rows] = await conn.query(`SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME,
+      k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE
+      FROM information_schema.KEY_COLUMN_USAGE k
+      JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+        ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.TABLE_NAME = k.TABLE_NAME
+        AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+      WHERE k.CONSTRAINT_SCHEMA = DATABASE() AND k.REFERENCED_TABLE_NAME IS NOT NULL`);
+    return rows.map(normalizeRow);
+  };
+  const matches = (expected, actual) => Object.keys(expected).filter((k) => k !== "statement")
+    .every((k) => expected[k] === actual[k]);
+  const existing = await readKeys();
+  // Preflight all existing named constraints before adding any missing ones.
+  const missing = [];
+  for (const key of keys) {
+    const found = existing.filter((r) => r.table_name === key.table_name && r.constraint_name === key.constraint_name);
+    if (found.length && (found.length !== 1 || !matches(key, found[0]))) {
+      throw new Error(`foreign key definition mismatch: ${key.table_name}.${key.constraint_name}`);
+    }
+    if (!found.length) missing.push(key);
+  }
+  console.log(`[migrate] recovering ${name}: ${missing.length} missing foreign key(s); existing tables are preserved`);
+  for (const key of missing) {
+    try { await conn.query(key.statement); }
+    catch (error) {
+      throw new Error(`cannot recover ${name}, foreign key ${key.constraint_name}: ${error?.message ?? error}; use a migration account with REFERENCES privilege on the referenced tables, then rerun. No migration history was changed.`, { cause: error });
+    }
+  }
+  const verified = await readKeys();
+  if (keys.some((key) => !verified.some((actual) => matches(key, actual)))) {
+    throw new Error(`cannot recover ${name}: foreign key verification failed; migration history unchanged`);
+  }
+  // Keep the original error record, following Prisma resolve's append-only model.
+  // DDL commits independently; if this transaction fails, another run checks the FKs again.
+  await conn.query("START TRANSACTION");
+  try {
+    await conn.query("UPDATE `_prisma_migrations` SET rolled_back_at = CURRENT_TIMESTAMP(3) WHERE id = ? AND rolled_back_at IS NULL", [previous.id]);
+    await conn.query("INSERT INTO `_prisma_migrations` (id, checksum, migration_name, finished_at, applied_steps_count) VALUES (?, ?, ?, CURRENT_TIMESTAMP(3), 1)", [randomUUID(), checksum(sql), name]);
+    await conn.query("COMMIT");
+  } catch (error) { await conn.query("ROLLBACK"); throw error; }
+  console.log(`[migrate] recovered ${name}; original failure retained in migration history`);
+}
 
 export async function applyMigrations(conn, directory = migrationsDirectory) {
   const [lock] = await conn.query("SELECT GET_LOCK(?, 30) AS acquired", [lockName]);
@@ -21,13 +88,16 @@ export async function applyMigrations(conn, directory = migrationsDirectory) {
       started_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       applied_steps_count INTEGER UNSIGNED NOT NULL DEFAULT 0
     ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
-    const [rows] = await conn.query("SELECT migration_name, checksum, finished_at, logs, applied_steps_count FROM `_prisma_migrations` WHERE rolled_back_at IS NULL");
+    const [rows] = await conn.query("SELECT migration_name, id, checksum, finished_at, logs, applied_steps_count FROM `_prisma_migrations` WHERE rolled_back_at IS NULL");
     const history = new Map();
     for (const source of rows) {
-      const row = Object.fromEntries(Object.entries(source).map(([k, v]) => [k.toLowerCase(), v]));
-      if (!row.finished_at || row.logs || Number(row.applied_steps_count) < 1) {
+      const row = normalizeRow(source);
+      // Prisma baselines/resolve may have 0 steps. That counter is deprecated.
+      // Keep checking logs because the old JS runner set finished_at even on failure.
+      if ((!row.finished_at || row.logs) && !isLegacyInitFailure(row)) {
         throw new Error(`failed or unfinished migration ${row.migration_name}; inspect and explicitly resolve before deployment`);
       }
+      if (history.has(row.migration_name)) throw new Error(`multiple active migration records for ${row.migration_name}`);
       history.set(row.migration_name, row);
     }
     const entries = await readdir(directory, { withFileTypes: true });
@@ -43,6 +113,9 @@ export async function applyMigrations(conn, directory = migrationsDirectory) {
     }
     for (const name of history.keys()) {
       if (!names.includes(name)) throw new Error(`applied migration ${name} is missing from this release`);
+    }
+    for (const migration of migrations) {
+      if (migration.previous && isLegacyInitFailure(migration.previous)) await recoverLegacyInit(conn, migration);
     }
     let applied = 0;
     for (const { name, sql, previous } of migrations) {
