@@ -77,7 +77,8 @@ async function recoverLegacyInit(conn, { name, sql, previous }) {
   console.log(`[migrate] recovered ${name}; original failure retained in migration history`);
 }
 
-export async function applyMigrations(conn, directory = migrationsDirectory) {
+export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "strict" } = {}) {
+  if (!["strict", "legacy"].includes(historyMode)) throw new Error(`invalid migration history mode: ${historyMode}; expected strict or legacy`);
   const [lock] = await conn.query("SELECT GET_LOCK(?, 30) AS acquired", [lockName]);
   if (Number(lock[0]?.acquired ?? lock[0]?.ACQUIRED) !== 1) throw new Error("could not acquire migration deployment lock");
   try {
@@ -94,7 +95,8 @@ export async function applyMigrations(conn, directory = migrationsDirectory) {
       const row = normalizeRow(source);
       // Prisma baselines/resolve may have 0 steps. That counter is deprecated.
       // Keep checking logs because the old JS runner set finished_at even on failure.
-      if ((!row.finished_at || row.logs) && !isLegacyInitFailure(row)) {
+      if ((!row.finished_at || row.logs) && !isLegacyInitFailure(row)
+        && !(historyMode === "legacy" && row.finished_at)) {
         throw new Error(`failed or unfinished migration ${row.migration_name}; inspect and explicitly resolve before deployment`);
       }
       if (history.has(row.migration_name)) throw new Error(`multiple active migration records for ${row.migration_name}`);
@@ -114,8 +116,23 @@ export async function applyMigrations(conn, directory = migrationsDirectory) {
     for (const name of history.keys()) {
       if (!names.includes(name)) throw new Error(`applied migration ${name} is missing from this release`);
     }
+    const legacySkipped = new Set();
+    for (const { name, sql, previous } of migrations) {
+      if (!previous || (!previous.logs && previous.finished_at)) continue;
+      // Explicit compatibility with the old JS runner only. Its completed error
+      // records use a distinct checksum. Never hide failures from the new runner.
+      if (historyMode === "legacy" && previous.finished_at && previous.checksum === legacyChecksum(sql)) {
+        legacySkipped.add(name);
+      } else if (!isLegacyInitFailure(previous)) {
+        throw new Error(`failed or unfinished migration ${name}; inspect and explicitly resolve before deployment`);
+      }
+    }
     for (const migration of migrations) {
-      if (migration.previous && isLegacyInitFailure(migration.previous)) await recoverLegacyInit(conn, migration);
+      if (legacySkipped.has(migration.name)) {
+        console.warn(`[migrate] legacy mode: skipping recorded historical failure ${migration.name}; original error record preserved, missing foreign keys are NOT repaired`);
+      } else if (migration.previous && isLegacyInitFailure(migration.previous)) {
+        await recoverLegacyInit(conn, migration);
+      }
     }
     let applied = 0;
     for (const { name, sql, previous } of migrations) {
@@ -147,7 +164,9 @@ async function main() {
     timezone: url.searchParams.get("timezone") ?? "Z", multipleStatements: true, connectTimeout: 30000,
   });
   try {
-    const count = await applyMigrations(conn);
+    const count = await applyMigrations(conn, migrationsDirectory, {
+      historyMode: process.env.MIGRATION_HISTORY_MODE ?? "strict",
+    });
     console.log(`[migrate] applied ${count} new migration(s)`);
   } finally { await conn.end(); }
 }

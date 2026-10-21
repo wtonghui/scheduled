@@ -36,6 +36,23 @@ entrypoint 默认只启动服务。旧的“容器启动顺便迁移/seed”流�
 
 **旧版初始化迁移的外键权限错误**
 
+如需保持旧部署“有历史记录就跳过，未记录的新迁移照常执行”的行为，可显式设置：
+
+```dotenv
+RUN_MIGRATIONS_ON_STARTUP=true
+RUN_SEED_ON_STARTUP=true
+USE_PRISMA_MIGRATE=false
+MIGRATION_HISTORY_MODE=legacy
+```
+
+`MIGRATION_HISTORY_MODE` 默认 `strict`，仅作用于 JS 迁移脚本。`legacy` 仅兼容旧版 JS
+脚本特有校验和匹配、且 `finished_at` 非空的失败历史记录，涵盖初始化、owner_token 等迁移。
+该模式会输出警告、保留原历史记录，不自动补外键或修改已有数据；它不会确认数据库结构完整。
+缺失字段、索引或外键可能仍影响业务行为，需单独安排核验。此模式不跳过新迁移：
+没有历史记录的迁移仍执行，执行错误仍阻止启动，新版脚本产生的未完成/失败记录也仍阻止启动。
+历史 SQL 校验和不一致、文件缺失以及未结束的旧迁移同样不放行。
+如果选择补齐外键和修复历史，恢复 `MIGRATION_HISTORY_MODE=strict` 并使用具备权限的迁移账号。
+
 旧版 JS 迁移器会在失败时也填写 `finished_at`，下一次启动跳过已有记录。升级后可能因此暴露
 `20260820072048_init` 的历史 `REFERENCES command denied to user ...` 错误。
 修复版只对该初始化迁移、旧版校验和、已结束且零步骤的外键权限错误启用自动恢复：
