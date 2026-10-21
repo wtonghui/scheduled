@@ -23,16 +23,23 @@ function migrationSql(sql, foreignKeyMode) {
 }
 const ownerMigration = "20260824015447_add_task_owner_token";
 const attachmentMigration = "20261019100000_add_email_attachment_filename";
+// Confirmed historical spelling. Do not guess dates or normalize arbitrary names.
+const attachmentAlias = "202610191000000_add_email_attachment_filename";
+const canonicalMigrationName = (name) => name === attachmentAlias ? attachmentMigration : name;
+const migrationKind = (name) => name === "20260820072048_init" ? "init"
+  : name === ownerMigration ? "owner" : name === attachmentMigration ? "attachment" : null;
+const isSuccessful = (row) => !!row.finished_at && !row.logs;
 const recoveryKind = (row) => {
   if (isLegacyInitFailure(row)) return "init";
   if (row.migration_name === ownerMigration && /REFERENCES command denied/i.test(row.logs ?? "")) return "owner";
-  if (row.migration_name === attachmentMigration && /Duplicate column name ['`]?attachment_filename/i.test(row.logs ?? "")) return "attachment";
+  if (canonicalMigrationName(row.migration_name) === attachmentMigration && /Duplicate column name ['`]?attachment_filename/i.test(row.logs ?? "")) return "attachment";
   return null;
 };
 
 // Only the original init has all CREATE TABLE statements before its FK statements.
 // Never replay its CREATE TABLE section against a database containing user data.
-async function recoverLegacyInit(conn, { name, sql, previous }, foreignKeyMode) {
+async function recoverLegacyInit(conn, migration, foreignKeyMode) {
+  const { name, sql } = migration;
   const tables = [...sql.matchAll(/CREATE TABLE `([^`]+)` \(([\s\S]*?)\) DEFAULT/g)];
   const keys = [...sql.matchAll(/ALTER TABLE `([^`]+)` ADD CONSTRAINT `([^`]+)` FOREIGN KEY \(`([^`]+)`\) REFERENCES `([^`]+)`\(`([^`]+)`\) ON DELETE (RESTRICT|CASCADE) ON UPDATE (CASCADE);/g)]
     .map(([statement, table, constraint, column, parent, parentColumn, onDelete, onUpdate]) => ({
@@ -49,7 +56,7 @@ async function recoverLegacyInit(conn, { name, sql, previous }, foreignKeyMode) 
     }
   }
   await ensureForeignKeys(conn, keys, name, foreignKeyMode);
-  await resolveRecoveredMigration(conn, { name, sql, previous });
+  await resolveRecoveredMigration(conn, migration);
 }
 
 async function ensureForeignKeys(conn, keys, name, foreignKeyMode) {
@@ -98,12 +105,14 @@ async function ensureForeignKeys(conn, keys, name, foreignKeyMode) {
   }
 }
 
-async function resolveRecoveredMigration(conn, { name, sql, previous }) {
+async function resolveRecoveredMigration(conn, { name, sql, previous, previousRows = [previous] }) {
   // Keep the original error record, following Prisma resolve's append-only model.
   // DDL commits independently; if this transaction fails, another run checks the FKs again.
   await conn.query("START TRANSACTION");
   try {
-    await conn.query("UPDATE `_prisma_migrations` SET rolled_back_at = CURRENT_TIMESTAMP(3) WHERE id = ? AND rolled_back_at IS NULL", [previous.id]);
+    for (const record of previousRows) {
+      await conn.query("UPDATE `_prisma_migrations` SET rolled_back_at = CURRENT_TIMESTAMP(3) WHERE id = ? AND rolled_back_at IS NULL", [record.id]);
+    }
     await conn.query("INSERT INTO `_prisma_migrations` (id, checksum, migration_name, finished_at, applied_steps_count) VALUES (?, ?, ?, CURRENT_TIMESTAMP(3), 1)", [randomUUID(), checksum(sql), name]);
     await conn.query("COMMIT");
   } catch (error) { await conn.query("ROLLBACK"); throw error; }
@@ -188,30 +197,40 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
         && !(historyMode === "legacy" && row.finished_at)) {
         throw new Error(`failed or unfinished migration ${row.migration_name}; inspect and explicitly resolve before deployment`);
       }
-      if (history.has(row.migration_name)) throw new Error(`multiple active migration records for ${row.migration_name}`);
-      history.set(row.migration_name, row);
+      const name = canonicalMigrationName(row.migration_name);
+      const attempts = history.get(name) ?? [];
+      attempts.push(row);
+      history.set(name, attempts);
     }
     const entries = await readdir(directory, { withFileTypes: true });
     const names = entries.filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name).sort();
     const migrations = [];
     for (const name of names) {
       const sql = await readFile(join(directory, name, "migration.sql"), "utf8");
-      const previous = history.get(name);
-      if (previous && ![checksum(sql), legacyChecksum(sql)].includes(previous.checksum)) {
-        throw new Error(`checksum mismatch for applied migration ${name}`);
+      const previousRows = history.get(name) ?? [];
+      // Validate every attempt, not just whichever row happens to be selected.
+      for (const record of previousRows) {
+        if (![checksum(sql), legacyChecksum(sql)].includes(record.checksum)) {
+          throw new Error(`checksum mismatch for applied migration ${record.migration_name}, record ${record.id}`);
+        }
+      }
+      const previous = previousRows.find((row) => !isSuccessful(row)) ?? previousRows[0];
+      const needsConsolidation = previousRows.length > 1 || previousRows.some((row) => row.migration_name !== name);
+      if (needsConsolidation && (!migrationKind(name) || previousRows.some((row) => !isSuccessful(row) && !recoveryKind(row)))) {
+        throw new Error(`multiple active migration records for ${name}; contains unsupported history, inspect before deployment`);
       }
       // Validate unsupported DDL before any historical repair or new migration.
-      migrations.push({ name, sql, previous, executableSql: migrationSql(sql, foreignKeyMode) });
+      migrations.push({ name, sql, previous, previousRows, needsConsolidation, executableSql: migrationSql(sql, foreignKeyMode) });
     }
     for (const name of history.keys()) {
       if (!names.includes(name)) throw new Error(`applied migration ${name} is missing from this release`);
     }
     const legacySkipped = new Set();
-    for (const { name, sql, previous } of migrations) {
+    for (const { name, sql, previous, needsConsolidation } of migrations) {
       if (!previous || (!previous.logs && previous.finished_at)) continue;
       // Explicit compatibility with the old JS runner only. Its completed error
       // records use a distinct checksum. Never hide failures from the new runner.
-      if (historyMode === "legacy" && previous.finished_at && previous.checksum === legacyChecksum(sql)) {
+      if (!needsConsolidation && historyMode === "legacy" && previous.finished_at && previous.checksum === legacyChecksum(sql)) {
         legacySkipped.add(name);
       } else if (!recoveryKind(previous)) {
         throw new Error(`failed or unfinished migration ${name}; inspect and explicitly resolve before deployment`);
@@ -221,7 +240,10 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       if (legacySkipped.has(migration.name)) {
         console.warn(`[migrate] legacy mode: skipping recorded historical failure ${migration.name}; original error record preserved, missing foreign keys are NOT repaired`);
       } else if (migration.previous) {
-        const kind = recoveryKind(migration.previous);
+        const kind = recoveryKind(migration.previous) ?? (migration.needsConsolidation ? migrationKind(migration.name) : null);
+        if (migration.needsConsolidation) {
+          console.log(`[migrate] reconciling ${migration.previousRows.length} verified history record(s) for ${migration.name}; original names and logs will be preserved`);
+        }
         if (kind === "init") await recoverLegacyInit(conn, migration, foreignKeyMode);
         if (kind === "owner") await recoverOwner(conn, migration, foreignKeyMode);
         if (kind === "attachment") {

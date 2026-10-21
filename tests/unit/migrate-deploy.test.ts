@@ -56,6 +56,7 @@ async function legacyInit() {
     checksum: createHash("sha512").update(sql).digest("hex").slice(0, 64),
     finished_at: new Date(), logs: "REFERENCES command denied to user 'hxagent'@'%' for table 'tenant'",
     applied_steps_count: 0 };
+  const records = [record];
   const { directory, query } = await fixture([record]);
   await mkdir(join(directory, name));
   await writeFile(join(directory, name, "migration.sql"), sql);
@@ -71,7 +72,7 @@ async function legacyInit() {
   const existing = foreignKeys.slice(0, 1); // An earlier manual repair already added one FK.
   query.mockImplementation(async (statement: string) => {
     if (statement.includes("GET_LOCK")) return [[{ acquired: 1 }]];
-    if (statement.includes("FROM `_prisma_migrations`")) return [[record]];
+    if (statement.includes("FROM `_prisma_migrations`")) return [records];
     if (statement.includes("information_schema.COLUMNS")) return [columns];
     if (statement.includes("invalid_count")) return [[{ invalid_count: 0 }]];
     if (statement.includes("information_schema.KEY_COLUMN_USAGE")) return [existing];
@@ -79,7 +80,7 @@ async function legacyInit() {
     if (fk) existing.push(fk);
     return [{ affectedRows: 1 }];
   });
-  return { directory, query, record, columns, existing, foreignKeys };
+  return { directory, query, record, records, columns, existing, foreignKeys };
 }
 
 it("resumes only missing init foreign keys and preserves the original failure for audit", async () => {
@@ -266,4 +267,12 @@ it("application mode blocks unsupported inline foreign keys before executing bus
   await writeFile(join(directory, "001", "migration.sql"), "CREATE TABLE child (id INT, FOREIGN KEY (id) REFERENCES parent(id));");
   await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).rejects.toThrow(/unsupported foreign key DDL/i);
   expect(query.mock.calls.some(([sql]) => sql.startsWith("CREATE TABLE child") || sql.startsWith("INSERT INTO"))).toBe(false);
+});
+
+it("application mode resolves all verified duplicate init attempts without recreating tables", async () => {
+  const { directory, query, record, records } = await legacyInit();
+  records.push({ ...record, id: "second-init-failure" });
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).resolves.toBe(1);
+  expect(query.mock.calls.filter(([sql]) => sql.includes("SET rolled_back_at"))).toHaveLength(2);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
 });

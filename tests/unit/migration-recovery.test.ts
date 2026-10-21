@@ -210,3 +210,20 @@ it("rolls back the entire history consolidation when its success record cannot b
   expect(query.mock.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true);
   expect(query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(false);
 });
+
+it("repairs a successful extra-zero alias too, keeping exactly the canonical name for the new record", async () => {
+  const { directory, query, record, columns } = await fixture(attachmentName, "");
+  record.migration_name = attachmentAlias;
+  columns.push(attachmentColumn("email_log_archive"));
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  expect(query.mock.calls.find(([sql]) => sql.startsWith("INSERT INTO"))?.[1]?.[2]).toBe(attachmentName);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
+});
+
+it("application mode resolves every duplicate owner permission failure without reassigning tasks", async () => {
+  const { directory, query, record, records } = await fixture(ownerName, "REFERENCES command denied to user hxagent");
+  records.push({ ...record, id: "another-owner-failure" });
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).resolves.toBe(0);
+  expect(query.mock.calls.filter(([sql]) => sql.includes("SET rolled_back_at"))).toHaveLength(2);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("UPDATE `task`") || sql.includes("ADD CONSTRAINT"))).toBe(false);
+});
