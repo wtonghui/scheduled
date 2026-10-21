@@ -33,6 +33,7 @@ async function fixture() {
     destroy: vi.fn(),
     query: vi.fn(async (sql: string) => {
       if (sql.includes("GET_LOCK")) throw Object.assign(new Error("FUNCTION GET_LOCK does not exist"), { code: "ER_SP_DOES_NOT_EXIST", errno: 1305 });
+      if (sql.startsWith("SHOW COLLATION")) return [[{ Collation: "utf8mb4_unicode_ci" }]];
       if (sql.includes("SELECT migration_name")) return [[]];
       return [{ affectedRows: 1 }];
     }),
@@ -190,4 +191,23 @@ it("uses MySQL session timeout settings on a non-OceanBase fallback connection",
   lock.query.mockImplementation(async (sql: string) => sql.includes("VERSION()") ? [[{ version: "8.0.44" }]] : query(sql));
   await expect(applyMigrations(conn, directory)).resolves.toBe(1);
   expect(lock.query.mock.calls.some(([sql]) => sql === "SET SESSION innodb_lock_wait_timeout = 30")).toBe(true);
+});
+
+it.each(["original", "strict", "legacy"])("adapts %s DDL to OceanBase's available collation without changing recorded SQL checksums", async (historyMode) => {
+  const { directory, conn } = await fixture();
+  const sql = "CREATE TABLE compatibility_probe (id INT) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;";
+  await writeFile(join(directory, "001", "migration.sql"), sql);
+  const query = conn.query.getMockImplementation()!;
+  conn.query.mockImplementation(async (statement: string) => {
+    if (statement.startsWith("SHOW COLLATION")) return statement.includes("utf8mb4_unicode_ci") ? [[]] : [[{ Collation: "utf8mb4_general_ci" }]];
+    return query(statement);
+  });
+  await expect(applyMigrations(conn, directory, { historyMode, foreignKeyMode: "application" })).resolves.toBe(1);
+  const ddl = conn.query.mock.calls.map(([statement]) => statement).filter((statement) => statement.startsWith("CREATE TABLE"));
+  expect(ddl.length).toBe(2);
+  expect(ddl.every((statement) => statement.includes("COLLATE utf8mb4_general_ci"))).toBe(true);
+  const { createHash } = await import("node:crypto");
+  const digest = createHash("sha256").update(sql).digest("hex");
+  const historyInsert = conn.query.mock.calls.find(([statement]) => statement.startsWith("INSERT INTO `_prisma_migrations`"));
+  expect(historyInsert?.[1]?.[1]).toBe(digest);
 });
