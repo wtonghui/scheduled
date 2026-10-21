@@ -28,8 +28,8 @@ export const NotifyOnSchema = z.enum(["succeeded", "failed", "succeeded_with_res
 
 /**
  * 一次性时刻：ISO 8601（允许 `Z` 或 `+08:00` 偏移，绝对时刻）。
- * 允许过去时刻（历史配置/补录）：worker 对 past runAt 到点即领跑完一次自动停用；
- * 无未来执行点时由 service 落库停用态（同 worker 自动停用语义）。
+ * 允许过去时刻（历史配置/补录）：但不补跑——写时定夺落库停用态
+ * （disabledReason=no_future_schedule，nextRunAt=null），worker 不会领取执行。
  */
 export const RunAtSchema = z
   .string()

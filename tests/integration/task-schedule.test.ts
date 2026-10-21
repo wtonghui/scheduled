@@ -19,6 +19,21 @@ function nyHourOf(date: Date): number {
   return Number(parts.find((p) => p.type === "hour")?.value);
 }
 
+/**
+ * 驱动领取直到一次性任务被「领一次即停用」，断言只看库态。
+ * 认领是跨租户全局的：并行测试文件可能先领走本任务，故不能断言「返回的 items 里
+ * 有本任务」，只断言最终库态（停用 + nextRunAt=null + run_once_done）。
+ */
+async function settleRunOnce(taskId: string, workerId: string) {
+  for (let i = 0; i < 25; i++) {
+    await claimDueItems(workerId, 30, 200);
+    const row = await prisma.task.findUnique({ where: { id: taskId } });
+    if (row && !row.enabled && row.nextRunAt === null) return row;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return prisma.task.findUnique({ where: { id: taskId } });
+}
+
 describe("task schedule extensions (integration)", () => {
   let tenantId: string;
   let ownerTokenId: string;
@@ -50,7 +65,7 @@ describe("task schedule extensions (integration)", () => {
     expect(view.retryDelayMs).toBeNull();
   });
 
-  it("accepts past runAt → stored with nextRunAt == runAt, enabled (worker settles run_once_done)", async () => {
+  it("past runAt → settled disabled (no_future_schedule), never scheduled", async () => {
     const view = await taskService.create(tenantId, ownerTokenId, {
       name: "once-past",
       runAt: new Date(Date.now() - 1_000).toISOString(),
@@ -58,9 +73,10 @@ describe("task schedule extensions (integration)", () => {
       payload: {},
       recipients: ["ops@example.com"],
     });
-    expect(view.enabled).toBe(true);
-    expect(view.disabledReason).toBeNull();
-    expect(view.nextRunAt?.getTime()).toBe(view.runAt?.getTime());
+    expect(view.enabled).toBe(false);
+    expect(view.disabledReason).toBe("no_future_schedule");
+    expect(view.nextRunAt).toBeNull();
+    expect(view.runAt).toBeInstanceOf(Date);
   });
 
   it("rejects cron+runAt together → 400", async () => {
@@ -364,11 +380,62 @@ describe("task schedule extensions (integration)", () => {
       recipients: ["ops@example.com"],
     });
     await new Promise((resolve) => setTimeout(resolve, 2_000));
-    const items = await claimDueItems("sched-ext-worker", 30, 200);
-    expect(items.some((i) => i.task.id === created.id)).toBe(true);
+    const row = await settleRunOnce(created.id, "sched-ext-worker");
+    expect(row?.enabled).toBe(false);
+    expect(row?.nextRunAt).toBeNull();
+    expect(row?.disabledReason).toBe("run_once_done");
+  }, 15_000);
+
+  it("past runAt task: not claimed, not executed, stored disabled (no_future_schedule)", async () => {
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "once-past-claim",
+      runAt: new Date(Date.now() - 1_000).toISOString(),
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    // 过去时刻的一次性任务不补跑：落库即停用态，worker 无从领取
+    expect(created.enabled).toBe(false);
+    expect(created.disabledReason).toBe("no_future_schedule");
+    expect(created.nextRunAt).toBeNull();
+
+    const items = await claimDueItems("sched-ext-past-worker", 30, 200);
+    expect(items.some((i) => i.task.id === created.id)).toBe(false);
+
     const row = await prisma.task.findUnique({ where: { id: created.id } });
     expect(row?.enabled).toBe(false);
     expect(row?.nextRunAt).toBeNull();
+    expect(row?.disabledReason).toBe("no_future_schedule");
+    expect(Number(row?.consumedRuns)).toBe(0);
+
+    const executions = await prisma.taskExecution.findMany({ where: { taskId: created.id } });
+    expect(executions).toHaveLength(0);
+  }, 15_000);
+
+  it("update to a past runAt → settled disabled (no_future_schedule), no revive", async () => {
+    const created = await taskService.create(tenantId, ownerTokenId, {
+      name: "once-past-update",
+      runAt: new Date(Date.now() + 3_600_000).toISOString(),
+      taskType: "noop",
+      payload: {},
+      recipients: ["ops@example.com"],
+    });
+    const updated = await taskService.update(tenantId, created.id, {
+      runAt: new Date(Date.now() - 1_000).toISOString(),
+      version: created.version,
+    });
+    expect(updated.enabled).toBe(false);
+    expect(updated.disabledReason).toBe("no_future_schedule");
+    expect(updated.nextRunAt).toBeNull();
+
+    // 同包 enabled:true 也不复活过去时刻（写时定夺，不补跑）
+    const revived = await taskService.update(tenantId, created.id, {
+      enabled: true,
+      version: updated.version,
+    });
+    expect(revived.enabled).toBe(false);
+    expect(revived.disabledReason).toBe("no_future_schedule");
+    expect(revived.nextRunAt).toBeNull();
   }, 15_000);
 });
 

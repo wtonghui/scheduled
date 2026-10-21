@@ -582,15 +582,20 @@ export async function create(
   const timezone = data.timezone ?? DEFAULT_TIMEZONE;
   const startsAt = data.startsAt ? new Date(data.startsAt) : null;
   const schedule = { cron: data.cron, scheduleIntervalSeconds: data.scheduleIntervalSeconds };
-  // next_run_at 计算口径不变：runAt 原样落库（过去时刻由 worker 到点即领、跑完
-  // 自动停 run_once_done，与重启用路径同语义）；重复调度从 max(now, startsAt) 起算。
+  // next_run_at 计算口径：runAt 原样落库；重复调度从 max(now, startsAt) 起算。
   let nextRunAt = data.runAt
     ? new Date(data.runAt)
     : resolveFirstRun(schedule, startsAt, timezone, new Date());
   if (data.skipHolidays && !isHolidayConfigured()) {
     throw new AppError(400, "VALIDATION", "holiday API not configured (HOLIDAY_API_URL/APP_KEY)");
   }
-  if (nextRunAt) {
+  // 过去时刻的一次性任务不补跑：runAt 是绝对时刻，配置时已过期即无未来执行点，
+  // 直接落库停用态（no_future_schedule），worker 不再领取（与预览口径一致：
+  // 预览同样对过去 runAt 回 stopped=no-future-schedule）。
+  const pastRunAt = data.runAt ? new Date(data.runAt).getTime() <= Date.now() : false;
+  if (pastRunAt) {
+    nextRunAt = null;
+  } else if (nextRunAt) {
     nextRunAt = await applyHolidayPolicy(nextRunAt, {
       skipHolidays: data.skipHolidays,
       holidayPolicy: data.holidayPolicy,
@@ -602,7 +607,9 @@ export async function create(
   // endsAt → no_future_schedule）：调度算不出未来执行点，或首跑已超 endsAt 窗口，
   // 不再 400，而是直接以停用态落库（写时定夺停用原因），避免产生僵尸启用任务。
   let settleStop: "ends_at" | "no_future_schedule" | null = null;
-  if (nextRunAt) {
+  if (pastRunAt) {
+    settleStop = "no_future_schedule";
+  } else if (nextRunAt) {
     if (data.endsAt && new Date(data.endsAt).getTime() <= nextRunAt.getTime()) {
       settleStop = "ends_at";
       nextRunAt = null;
@@ -835,22 +842,30 @@ export async function update(
     };
     const effPolicy =
       data.holidayPolicy !== undefined ? data.holidayPolicy : existing.holidayPolicy;
-    nextRunAt = effRunAt
-      ? effRunAt
-      : await applyHolidayPolicy(
-          resolveFirstRun(effSchedule, effStartsAt, effTimezone, new Date()),
-          {
-            skipHolidays: effSkipHolidays,
-            holidayPolicy: effPolicy,
-            timezone: effTimezone,
-            schedule: effSchedule,
-          },
-        );
+    // 过去时刻的一次性任务不补跑（写时定夺）：runAt 是绝对时刻，配置时已过期即
+    // 无未来执行点 → 落库停用态（no_future_schedule），worker 不再领取。
+    const pastRunAt = effRunAt ? effRunAt.getTime() <= Date.now() : false;
+    nextRunAt = pastRunAt
+      ? null
+      : effRunAt
+        ? effRunAt
+        : await applyHolidayPolicy(
+            resolveFirstRun(effSchedule, effStartsAt, effTimezone, new Date()),
+            {
+              skipHolidays: effSkipHolidays,
+              holidayPolicy: effPolicy,
+              timezone: effTimezone,
+              schedule: effSchedule,
+            },
+          );
     const effEndsAt =
       data.endsAt !== undefined ? (data.endsAt ? new Date(data.endsAt) : null) : existing.endsAt;
     // 时间校验放宽后的落库裁决（同 create：endsAt 优先于 no_future_schedule）：
     // 首跑已超 endsAt 窗口 或 调度算不出未来执行点 → 落库停用态（写时定夺），不再 400。
-    if (effEndsAt && nextRunAt && effEndsAt.getTime() <= nextRunAt.getTime()) {
+    if (pastRunAt) {
+      settleStop = "no_future_schedule";
+      nextRunAt = null;
+    } else if (effEndsAt && nextRunAt && effEndsAt.getTime() <= nextRunAt.getTime()) {
       settleStop = "ends_at";
       nextRunAt = null;
     } else if (!nextRunAt && !effRunAt) {
@@ -871,7 +886,7 @@ export async function update(
   } else if (data.enabled === true && existing.enabled === false) {
     // 重启用：同包带了新调度时复用上面已按生效值算出的 nextRunAt，
     // 否则按生效调度（含一次性时刻与时区，同包覆盖优先）重算；
-    // 已过的一次性时刻由 worker 到期即领。
+    // 已过的一次性时刻不补跑（落库停用态 no_future_schedule，不复活）。
     // 注意：直接用既有值重算会覆盖同包新 runAt，导致 nextRunAt=旧时刻、
     // worker 秒级误跑旧时刻后重新自动停用（disabledAt 看似“没清空”）。
     if (nextRunAt === undefined) {
@@ -901,15 +916,20 @@ export async function update(
       const reFirst = effRunAt
         ? effRunAt
         : resolveFirstRun(reSchedule, effStartsAt, effTimezone, new Date());
-      nextRunAt = await applyHolidayPolicy(reFirst, {
-        skipHolidays: effSkipHolidays,
-        holidayPolicy: effPolicy,
-        timezone: effTimezone,
-        schedule: reSchedule,
-      });
-      if (!nextRunAt && !effRunAt) {
-        // 重复调度算不出下次（cron 年份过期等）：允许编辑，但落库为停用态（写时定夺），
-        // runAt 单次除外——已过时刻按既有语义由 worker 到期即领。
+      // 过去时刻的一次性任务不补跑：重启用也不复活（落库停用态 no_future_schedule）。
+      const rePastRunAt = effRunAt ? effRunAt.getTime() <= Date.now() : false;
+      nextRunAt = rePastRunAt
+        ? null
+        : await applyHolidayPolicy(reFirst, {
+            skipHolidays: effSkipHolidays,
+            holidayPolicy: effPolicy,
+            timezone: effTimezone,
+            schedule: reSchedule,
+          });
+      if (rePastRunAt) {
+        settleStop = settleStop ?? "no_future_schedule";
+      } else if (!nextRunAt && !effRunAt) {
+        // 重复调度算不出下次（cron 年份过期等）：允许编辑，但落库为停用态（写时定夺）。
         // 该路径 policyTouched 必为 false（否则上面已算好 nextRunAt），endsAt 取既有值。
         settleStop = settleStop ?? (existing.endsAt ? "ends_at" : "no_future_schedule");
       }

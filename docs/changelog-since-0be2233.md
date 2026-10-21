@@ -116,7 +116,7 @@
 |------|------|
 | 类型 | string（可选） |
 | 是否必传 | 与上面两者三选一 |
-| 格式 | ISO 8601 带时区偏移，必须未来时刻 |
+| 格式 | ISO 8601 带时区偏移；允许过去时刻（历史配置/补录），但过去时刻不补跑 |
 | 默认值 | 无 |
 
 **合法示例**：
@@ -124,6 +124,7 @@
 ```json
 "runAt": "2026-09-12T10:00:00.000+08:00"
 "runAt": "2026-09-12T02:00:00.000Z"
+"runAt": "2026-09-01T10:00:00Z"    // 过去时刻：不执行，落库即停用态
 ```
 
 **非法示例**：
@@ -131,10 +132,9 @@
 ```json
 "runAt": "2026-09-12T10:00:00"    // 缺偏移，400
 "runAt": "2026-09-12 10:00"        // 非 ISO，400
-"runAt": "2026-09-01T10:00:00Z"    // 过去时刻，400
 ```
 
-**注意**：跑完自动 enabled=false 停用；禁止配 endsAt/maxRuns/overlapPolicy/startsAt/skipHolidays/holidayPolicy。
+**注意**：过去时刻**不补跑**——配置时已过期即落库停用态（enabled=false、nextRunAt=null、disabledReason=no_future_schedule），worker 不会领取执行。跑完自动 enabled=false 停用（disabledReason=run_once_done）。另：禁止配 endsAt/maxRuns/overlapPolicy/startsAt/skipHolidays/holidayPolicy。
 
 ---
 
@@ -165,7 +165,7 @@
 |------|------|
 | 类型 | string（可选） |
 | 是否必传 | 否 |
-| 格式 | ISO 8601 带时区偏移，必须未来 |
+| 格式 | ISO 8601 带时区偏移；允许过去时刻（历史配置/补录） |
 | 默认值 | 无（立即开始） |
 
 **示例**：
@@ -174,7 +174,7 @@
 "startsAt": "2026-09-15T00:00:00.000+08:00"
 ```
 
-**含义**：重复调度（cron/interval）的首次触发不早于此时刻。仅重复调度可配，runAt 一次性任务禁止配。
+**含义**：重复调度（cron/interval）的首次触发不早于此时刻。首跑从 max(now, startsAt) 起算（过去时刻不回拨基准），且包含端点：startsAt 恰为 cron 命中点时首跑即该时刻。仅重复调度可配，runAt 一次性任务禁止配。
 
 ### endsAt — 重复调度截止时刻
 
@@ -182,7 +182,7 @@
 |------|------|
 | 类型 | string（可选） |
 | 是否必传 | 否 |
-| 格式 | ISO 8601 带时区偏移，必须未来 |
+| 格式 | ISO 8601 带时区偏移；允许过去时刻（历史配置/补录） |
 | 默认值 | 无（不自动停） |
 
 **示例**：
@@ -191,7 +191,7 @@
 "endsAt": "2026-12-31T23:59:59.000+08:00"
 ```
 
-**含义**：重复调度到达此时刻后停止（enabled=false）。与 maxRuns 可共存，谁先到谁停。仅重复调度可配。
+**含义**：重复调度到达此时刻后停止（enabled=false）。与 maxRuns 可共存，谁先到谁停。仅重复调度可配。过期时刻按写时定夺处理：首跑已超窗时不再 400，直接以停用态落库（disabledReason=ends_at）。
 
 ### maxRuns — 总执行次数上限
 
@@ -560,7 +560,7 @@ runAt / startsAt / endsAt 这三个参数：
 - 必须是 ISO 8601 格式且带时区偏移
 - Z（UTC）和 +08:00（北京时间）都可以
 - 不带偏移的裸时间会被拒绝（400）
-- 必须是未来时刻（创建时校验）
+- 允许过去时刻（历史配置/补录）：runAt 过去时刻不补跑（落库即停用态 no_future_schedule）；startsAt 从 max(now, startsAt) 起算；endsAt 已过期则落库即停用态
 
 | 格式 | 示例 | 是否合法 |
 |------|------|----------|
@@ -679,11 +679,8 @@ X-Trigger-Type: 1
 | exactly one of cron, scheduleIntervalSeconds or runAt is required | 三种调度方式传了 0 个或 >1 个 |
 | invalid cron expression | cron 语法非法 |
 | runAt must be an ISO 8601 datetime | runAt 不是合法的带偏移 ISO 字符串 |
-| runAt must be in the future | runAt 是过去时刻 |
 | endsAt must be an ISO 8601 datetime | endsAt 格式不对 |
-| endsAt must be in the future | endsAt 是过去时刻 |
 | startsAt must be an ISO 8601 datetime | startsAt 格式不对 |
-| startsAt must be in the future | startsAt 是过去时刻 |
 | timezone is only meaningful with cron or runAt | interval 调度同时传了 timezone |
 | unknown IANA timezone | timezone 不是合法 IANA 时区名 |
 | run-once tasks take no end rules, startsAt, holiday rules or overlap policy | runAt 任务传了重复调度专属参数 |
