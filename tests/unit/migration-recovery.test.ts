@@ -127,3 +127,10 @@ it("rejects an incompatible owner index without rewriting it", async () => {
   await expect(applyMigrations({ query }, directory)).rejects.toThrow(/index.*mismatch/i);
   expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE") || sql.startsWith("CREATE INDEX"))).toBe(false);
 });
+
+it("application mode repairs owner history and indexes without requiring REFERENCES", async () => {
+  const { directory, query } = await fixture(ownerName, "REFERENCES command denied to user hxagent");
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).resolves.toBe(0);
+  expect(query.mock.calls.some(([sql]) => sql.includes("ADD CONSTRAINT"))).toBe(false);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(true);
+});

@@ -73,6 +73,7 @@ async function legacyInit() {
     if (statement.includes("GET_LOCK")) return [[{ acquired: 1 }]];
     if (statement.includes("FROM `_prisma_migrations`")) return [[record]];
     if (statement.includes("information_schema.COLUMNS")) return [columns];
+    if (statement.includes("invalid_count")) return [[{ invalid_count: 0 }]];
     if (statement.includes("information_schema.KEY_COLUMN_USAGE")) return [existing];
     const fk = foreignKeys.find((key) => key.statement === statement);
     if (fk) existing.push(fk);
@@ -229,4 +230,25 @@ it("legacy mode still fails when a newly executed migration fails", async () => 
 it("rejects unknown history modes instead of silently choosing a migration policy", async () => {
   const { directory, query } = await fixture([]);
   await expect(applyMigrations({ query }, directory, { historyMode: "legcy" })).rejects.toThrow(/history.*mode/i);
+});
+
+it("application mode resolves the known init failure after checking data without creating foreign keys", async () => {
+  const { directory, query } = await legacyInit();
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).resolves.toBe(1);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
+  expect(query.mock.calls.some(([sql]) => sql.includes("invalid_count"))).toBe(true);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(true);
+});
+
+it("application mode removes only supported standalone FK statements from fresh migrations", async () => {
+  const { directory, query } = await fixture([]);
+  await writeFile(join(directory, "001", "migration.sql"), "CREATE TABLE `child` (`id` INT);\nALTER TABLE `child` ADD CONSTRAINT `child_parent` FOREIGN KEY (`id`) REFERENCES `parent`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE;");
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).resolves.toBe(1);
+  expect(query.mock.calls.some(([sql]) => sql.includes("CREATE TABLE `child`") && sql.includes("FOREIGN KEY"))).toBe(false);
+  expect(query.mock.calls.some(([sql]) => sql.includes("CREATE TABLE `child`"))).toBe(true);
+});
+
+it("rejects unknown foreign-key modes", async () => {
+  const { directory, query } = await fixture([]);
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "offf" })).rejects.toThrow(/foreign.key.*mode/i);
 });
