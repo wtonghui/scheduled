@@ -35,15 +35,16 @@ export type ClaimItem =
 
 /**
  * 自动停用原因（写时定夺，与 TaskStopReason 枚举同值）：
- * run_once_done 单次跑完 / ends_at 到截止 / max_runs 到次数 / no_future_schedule 无未来计划。
+ * run_once_done 单次跑完 / ends_at 到截止 / max_runs 到次数 / no_future_schedule 无未来计划 / missed 单次漏执行。
  * 优先级与 planDueRow 一致：先 maxRuns 再 endsAt（共存时谁先命中记谁）。
  */
-export type AutoStopReason = "run_once_done" | "ends_at" | "max_runs" | "no_future_schedule";
+export type AutoStopReason = "run_once_done" | "ends_at" | "max_runs" | "no_future_schedule" | "missed";
 
 export type { RunTaskDefinition };
 
 interface DueRow {
   id: string;
+  version: number;
   cron: string | null;
   runAt: Date | null;
   scheduleIntervalSeconds: number | null;
@@ -123,7 +124,7 @@ function toTaskDefinition(row: DueRow): RunTaskDefinition {
 }
 
 const TASK_COLUMNS = Prisma.sql`
-  id, cron, run_at AS runAt, schedule_interval_seconds AS scheduleIntervalSeconds,
+  id, version, cron, run_at AS runAt, schedule_interval_seconds AS scheduleIntervalSeconds,
   timezone, overlap_policy AS overlapPolicy, ends_at AS endsAt, max_runs AS maxRuns,
   consumed_runs AS consumedRuns,
   skip_holidays AS skipHolidays, holiday_policy AS holidayPolicy,
@@ -235,8 +236,8 @@ interface DuePlan {
   row: DueRow;
   tick: Date;
   advanceTo: Date | null;
-  action: "claim" | "disable";
-  /** 停用原因：disable 必有；claim 仅 advanceTo==null 时有（本轮跑完即止） */
+  action: "claim" | "disable" | "skip";
+  /** 停用原因：disable 必有；claim/skip 仅 advanceTo==null 时有。 */
   stopReason: AutoStopReason | null;
 }
 
@@ -284,7 +285,7 @@ async function planDueRow(row: DueRow, now: Date): Promise<DuePlan> {
   if (row.maxRuns != null && Number(row.consumedRuns ?? 0) >= Number(row.maxRuns)) {
     return { row, tick, advanceTo: null, action: "disable", stopReason: "max_runs" };
   }
-  // endsAt 按本轮 tick 判定（tick 在窗口内就执行；重算的下次超窗只影响推进）
+  // endsAt 按本轮 tick 判定；窗口内的 tick 还需满足领取宽限期才能执行。
   if (row.endsAt && tick.getTime() > row.endsAt.getTime()) {
     return { row, tick, advanceTo: null, action: "disable", stopReason: "ends_at" };
   }
@@ -293,10 +294,15 @@ async function planDueRow(row: DueRow, now: Date): Promise<DuePlan> {
     now,
     row.timezone,
   );
-  // 注意 next==null 不拦执行：到期的一次性任务（runAt）无下次但本轮欠一次，
-  // 走原领取路径执行一次并停用（既有语义）
+  // next==null 不拦宽限期内的执行；过时计划则跳过，一次性任务记 missed。
   const next = await applyTaskHolidays(rawNext, row);
   const advanceTo = next && row.endsAt && next.getTime() > row.endsAt.getTime() ? null : next;
+  if (now.getTime() - tick.getTime() > config.WORKER_MISFIRE_GRACE_MS) {
+    return {
+      row, tick, advanceTo, action: "skip",
+      stopReason: advanceTo ? null : row.runAt ? "missed" : row.endsAt && next ? "ends_at" : "no_future_schedule",
+    };
+  }
   return {
     row,
     tick,
@@ -304,6 +310,29 @@ async function planDueRow(row: DueRow, now: Date): Promise<DuePlan> {
     action: "claim",
     stopReason: resolveAutoStopReason(row, tick, next, advanceTo),
   };
+}
+
+/** 跳过未入队的过时计划；推进和审计同事务，既有 pending/running 执行不受影响。 */
+async function skipMissedPlan(
+  tx: Prisma.TransactionClient, plan: DuePlan, workerId: string, now: Date,
+): Promise<void> {
+  const { row, tick, advanceTo, stopReason } = plan;
+  const changed = await tx.task.updateMany({
+    // version 防止 holiday 查询期间用户改配置/停用后被旧快照覆盖；tick 防多实例重复推进。
+    where: { id: row.id, enabled: true, version: row.version, nextRunAt: tick },
+    data: {
+      nextRunAt: advanceTo, enabled: advanceTo !== null,
+      disabledReason: stopReason,
+      disabledAt: advanceTo ? null : now,
+      disabledBy: advanceTo ? null : workerId,
+    },
+  });
+  if (changed.count === 0) return;
+  await tx.taskExecution.create({ data: {
+    taskId: row.id, idempotencyKey: `${row.id}:${tick.toISOString()}:missed`,
+    scheduledAt: tick, attempt: 1, trigger: "missed", status: "skipped", finishedAt: now,
+    error: { class: "misfire", message: "schedule exceeded claim grace period; skipped without execution", graceMs: config.WORKER_MISFIRE_GRACE_MS },
+  } });
 }
 
 /**
@@ -410,7 +439,10 @@ export async function claimDueItems(
 ): Promise<ClaimItem[]> {
   if (batchSize <= 0) return [];
   const started = Date.now();
-  const now = new Date();
+  // 迟到判断与到期/租约 SQL 使用同一 DB 时钟，避免 worker 时钟偏差丢计划。
+  const [clock] = await prisma.$queryRaw<Array<{ now: Date }>>`SELECT NOW(3) AS now`;
+  if (!clock) throw new Error("database clock unavailable");
+  const now = new Date(clock.now);
 
   // ── READ ──
   const due = (await prisma.$queryRaw(dueTasksSelectSql(batchSize))) as DueRow[];
@@ -470,6 +502,10 @@ export async function claimDueItems(
         continue;
       }
       handled.add(plan.row.id);
+      if (plan.action === "skip") {
+        await skipMissedPlan(tx, plan, workerId, now);
+        continue;
+      }
       if (plan.action === "disable") {
         // 停用条件写时重验（READ 快照可能已过期：用户放宽 endsAt/maxRuns 后谓词不成立则 0 行跳过，下轮正常领取）
         await tx.$executeRaw(
@@ -502,6 +538,10 @@ export async function claimDueItems(
         continue; // due 侧已处理同 tick（读分两次的交错窗口）
       }
       handled.add(row.id);
+      if (plan.action === "skip") {
+        await skipMissedPlan(tx, plan, workerId, now);
+        continue;
+      }
       if (plan.action === "disable") {
         // 同上：停用条件写时重验，用户放宽配置后 0 行跳过
         await tx.$executeRaw(

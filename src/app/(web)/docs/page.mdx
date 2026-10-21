@@ -791,10 +791,10 @@ curl http://localhost:3000/api/v1/tasks/cmt6yqpo50003m0vispoa9p9h/email-logs?pag
 - **节假日**：`skipHolidays=true` 时查日历；`drop`（默认）当次作废取下一非假日点，`postpone` 顺延到下一工作日同墙钟时刻。API 不可达按工作日处理（fail-open）。
 - **重叠策略**（`overlapPolicy`，仅重复调度）：`skip`（默认）跳过 / `queue` 排队 / `run` 允许并行。
 - **结束规则**（`endsAt` / `maxRuns`，仅重复调度，可共存）：谁先到谁停。
-- **结束原因**：任务停用时写 `disabledReason`（`manual` / `run_once_done` / `ends_at` / `max_runs` / `no_future_schedule` / `unknown`）+ `disabledAt` + `disabledBy`；重启用清空。
+- **结束原因**：任务停用时写 `disabledReason`（`manual` / `run_once_done` / `ends_at` / `max_runs` / `no_future_schedule` / `missed` / `unknown`）+ `disabledAt` + `disabledBy`；`missed` 表示一次性计划错过领取宽限期；重启用清空。
 - **执行进度**：`consumedRuns` 为已消耗配额（调度触发计；与 `maxRuns` 配对看进度，归档不影响）；`claimedBy` / `claimedUntil` 为当前租约持有 worker / 到期时间（null=空闲）。
 - **时间基准**：调度按 UTC 自洽；REST 返回 `+08:00` 偏移的 ISO 8601。
-- **不补跑**：worker 停机错过的运行不补执行，只推进到下一次未来触发。
+- **迟到计划不补跑**：尚未生成执行记录的计划允许正常领取延迟（`WORKER_MISFIRE_GRACE_MS`，默认 30 秒）。超过宽限期，重复任务直接从当前时间计算下一次未来触发；一次性任务停用并记 `missed`。跳过记录为 `trigger=missed`、`status=skipped`，不消耗 `maxRuns`。推进后没有有效未来计划时记 `ends_at` 或 `no_future_schedule`。规则覆盖停机恢复和运行中拥堵；已有 `pending`、排队、重试和运行中的执行不受此规则影响。
 
 查询任务是怎么结束的（详情/列表/创建/更新响应都带这几个只读字段）：
 

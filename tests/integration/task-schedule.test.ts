@@ -564,7 +564,7 @@ describe("end rules + overlap policy (integration)", () => {
     expect(row?.nextRunAt).toBeNull();
   });
 
-  it("endsAt: in-window tick still executes, then disables", async () => {
+  it("endsAt: in-window tick within grace still executes, then disables", async () => {
     const created = await taskService.create(tenantId, ownerTokenId, {
       name: "last-window",
       cron: "* * * * *",
@@ -573,10 +573,10 @@ describe("end rules + overlap policy (integration)", () => {
       payload: {},
       recipients: ["ops@example.com"],
     });
-    // tick（60 秒前，已到期）在窗口内；重算的下次必超窗 → 本轮要执行再停用
+    // tick 在结束窗口和领取宽限期内；重算的下次必超窗 → 本轮执行再停用
     await prisma.task.update({
       where: { id: created.id },
-      data: { endsAt: new Date(Date.now() - 30_000), nextRunAt: new Date(Date.now() - 60_000) },
+      data: { endsAt: new Date(Date.now() - 5_000), nextRunAt: new Date(Date.now() - 10_000) },
     });
     const items = await claimDueItems("sched-policy-worker", 30, 10);
     expect(items.some((i) => i.task.id === created.id)).toBe(true);
@@ -653,7 +653,7 @@ describe("end rules + overlap policy (integration)", () => {
       recipients: ["ops@example.com"],
     });
     await holdLease(created.id, "queue");
-    const tick1 = new Date(Date.now() - 60_000);
+    const tick1 = new Date(Date.now() - 25_000);
     await prisma.task.update({ where: { id: created.id }, data: { nextRunAt: tick1 } });
     await claimDueItems("sched-policy-worker", 30, 10);
     const first = await prisma.taskExecution.findFirst({

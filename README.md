@@ -71,5 +71,5 @@ npm run coverage         # 覆盖率门禁
 
 - PM2：`pm2 start ecosystem.config.cjs`（web + worker 两进程）。
 - 优雅关停：`SIGTERM` 停止领取 → 排空在途（`SHUTDOWN_GRACE_MS`）→ 干净退出。
-- 重启保留积压：启动不丢弃到期任务；重复调度恢复时合并为一次执行并推进到未来，一次性任务仍可领取。
+- 过时计划不补跑：未入队计划超过领取宽限期（`WORKER_MISFIRE_GRACE_MS`，默认 30 秒），重复任务直接推进未来触发，一次性任务记 `missed` 并停用；留 `missed/skipped` 审计，不消耗次数。已有 pending、排队、重试和运行中的执行继续按原规则处理。
 - 非安全项修复、迁移/回滚、Worker 指标和人工核验流程见 [可靠性修复说明](docs/reliability-remediation-2026-10-20.md)。

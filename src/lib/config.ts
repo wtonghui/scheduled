@@ -46,6 +46,8 @@ const EnvSchema = z.object({
 
   // worker 进程（research.md）
   WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(5000),
+  // 未生成执行行的计划允许的领取延迟；超出后跳过旧计划，仅推进未来调度。
+  WORKER_MISFIRE_GRACE_MS: z.coerce.number().int().min(1000).default(30000),
   WORKER_LEASE_SECONDS: z.coerce.number().int().min(5).default(60),
   WORKER_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(8),
   WORKER_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(50),

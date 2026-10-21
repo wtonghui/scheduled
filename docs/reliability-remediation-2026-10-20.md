@@ -92,7 +92,7 @@ OceanBase 实际环境尚需验证。迁移脚本回归测试覆盖了部分恢�
 - `/api/v1/readyz` 现在验证数据库、邮件和近期正常调度的 Worker；`/healthz` 仍只表示 Web 存活。
 - interrupted 表示业务结果未知。先按 executionId 核验下游流水，再在任务详情确认“核验成功/核验失败”，或调用 `POST /api/v1/executions/:id/resolve`，body 为 `{ "status": "succeeded", "note": "核验依据" }`。确认会留操作者与原始错误审计，不重发 HTTP 或业务通知。
 - 显式取消：`POST /api/v1/tasks/:id/cancel-pending`，返回取消条数；界面也有“取消待执行”。暂停未来触发与取消已有 pending 是两个操作。
-- 默认恢复不丢弃积压。确实需要丢弃时，在维护窗口执行 `npx tsx scripts/discard-missed.ts --discard-overdue`；推进会留下 missed/skipped 审计，一次性未执行任务标 missed。不要把这个命令加进每个副本启动流程。
+- 后续调度规则调整：启动恢复不直接推进计划，由正常领取循环统一判断迟到。未入队计划超过 `WORKER_MISFIRE_GRACE_MS`（默认 30 秒）自动跳过并推进未来触发；一次性任务停用为 missed，留下 missed/skipped 审计，不消耗配额。已有 pending、排队、重试和运行中的执行保留。`npx tsx scripts/discard-missed.ts --discard-overdue` 仍为显式维护工具，不要加进每个副本启动流程。
 - HTTP 和通知跨网络调用仍可能发生“对方成功、本地未知”。接收方应按逻辑事件/执行 ID 去重；本次修复不承诺分布式副作用恰好一次。
 
 **配置与数据保留**
