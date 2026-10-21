@@ -1,0 +1,102 @@
+import { createHash } from "node:crypto";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { applyMigrations } from "../../scripts/migrate-deploy.mjs";
+
+const directories: string[] = [];
+afterEach(async () => { for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true }); });
+const ownerName = "20260824015447_add_task_owner_token";
+const attachmentName = "20261019100000_add_email_attachment_filename";
+const attachmentColumn = (table: string) => ({ table_name: table, column_name: "attachment_filename", data_type: "varchar", character_maximum_length: 191, is_nullable: "YES" });
+
+async function fixture(name: string, logs: string, modern = false) {
+  const directory = await mkdtemp(join(tmpdir(), "scheduled-recovery-"));
+  directories.push(directory);
+  const sql = await readFile(new URL(`../../prisma/migrations/${name}/migration.sql`, import.meta.url), "utf8");
+  await mkdir(join(directory, name));
+  await writeFile(join(directory, name, "migration.sql"), sql);
+  const record = { id: "failed-record", migration_name: name,
+    checksum: createHash(modern ? "sha256" : "sha512").update(sql).digest("hex").slice(0, 64),
+    finished_at: modern ? null : new Date(), logs, applied_steps_count: 0 };
+  const columns = name === ownerName
+    ? [{ table_name: "task", column_name: "owner_token_id", data_type: "varchar", character_maximum_length: 191, is_nullable: "NO" }]
+    : [attachmentColumn("email_log")];
+  const indexes = [{ index_name: "task_owner_token_id_idx", column_name: "owner_token_id", seq_in_index: 1, non_unique: 1 }];
+  const keys: Record<string, string>[] = [];
+  let invalidOwners = 0;
+  const query = vi.fn(async (statement: string) => {
+    if (statement.includes("GET_LOCK")) return [[{ acquired: 1 }]];
+    if (statement.includes("SELECT migration_name")) return [[record]];
+    if (statement.includes("information_schema.COLUMNS")) return [columns];
+    if (statement.includes("information_schema.STATISTICS")) return [indexes];
+    if (statement.includes("information_schema.KEY_COLUMN_USAGE")) return [keys];
+    if (statement.includes("invalid_count")) return [[{ invalid_count: invalidOwners }]];
+    if (statement.includes("ADD CONSTRAINT `task_owner_token_id_fkey`")) keys.push({
+      table_name: "task", constraint_name: "task_owner_token_id_fkey", column_name: "owner_token_id",
+      referenced_table_name: "api_token", referenced_column_name: "id", delete_rule: "RESTRICT", update_rule: "CASCADE",
+    });
+    if (statement.includes("ADD COLUMN `attachment_filename`")) {
+      const table = statement.includes("`email_log_archive`") ? "email_log_archive" : "email_log";
+      columns.push(attachmentColumn(table));
+    }
+    return [{ affectedRows: 1 }];
+  });
+  return { directory, query, record, columns, indexes, keys, setInvalidOwners: (count: number) => { invalidOwners = count; } };
+}
+
+it("recovers owner-token REFERENCES failure without replaying the backfill or ADD COLUMN", async () => {
+  const { directory, query } = await fixture(ownerName, "REFERENCES command denied to user 'hxagent'@'%' for table 'apitoken'");
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  expect(query.mock.calls.some(([sql]) => sql.includes("ADD CONSTRAINT `task_owner_token_id_fkey`"))).toBe(true);
+  expect(query.mock.calls.some(([sql]) => sql.includes("ADD COLUMN") || sql.startsWith("UPDATE `task`"))).toBe(false);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(true);
+});
+
+it("does not resolve an owner migration when the account still lacks REFERENCES", async () => {
+  const { directory, query } = await fixture(ownerName, "REFERENCES command denied to user hxagent");
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string) => {
+    if (sql.includes("ADD CONSTRAINT")) throw new Error("REFERENCES command denied");
+    return original(sql);
+  });
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/REFERENCES.*privilege/i);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("blocks invalid or cross-tenant owners without silently changing task ownership", async () => {
+  const { directory, query, setInvalidOwners } = await fixture(ownerName, "REFERENCES command denied to user hxagent");
+  setInvalidOwners(1);
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/invalid.*owner/i);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE") || sql.startsWith("UPDATE `task`"))).toBe(false);
+});
+
+it("blocks a missing owner column rather than replaying the unsafe full migration", async () => {
+  const { directory, query, columns } = await fixture(ownerName, "REFERENCES command denied to user hxagent");
+  columns.length = 0;
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/owner_token_id/);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
+});
+
+it("recovers duplicate attachment column by adding only the missing archive column", async () => {
+  const { directory, query } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'", true);
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  const ddl = query.mock.calls.map(([sql]) => sql).filter((sql) => sql.startsWith("ALTER TABLE"));
+  expect(ddl).toEqual(["ALTER TABLE `email_log_archive` ADD COLUMN `attachment_filename` VARCHAR(191) NULL"]);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(true);
+});
+
+it("resolves history without DDL if both attachment columns already match", async () => {
+  const { directory, query, columns } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  columns.push(attachmentColumn("email_log_archive"));
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
+});
+
+it("rejects incompatible attachment columns before attempting other schema changes", async () => {
+  const { directory, query, columns } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
+  columns[0].character_maximum_length = 32;
+  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/attachment_filename.*mismatch/i);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE") || sql.includes("SET rolled_back_at"))).toBe(false);
+});
