@@ -1081,6 +1081,9 @@ export async function remove(tenantId: string, id: string): Promise<void> {
     if (locked.length === 0) {
       throw new AppError(404, "NOT_FOUND", "task not found");
     }
+    // Serialize deletion with pending -> running gates, which lock execution
+    // rows. Works with or without a physical task_execution -> task FK.
+    await tx.$queryRawUnsafe("SELECT id FROM task_execution WHERE task_id = ? FOR UPDATE", id);
     // 在飞守卫：有效租约（定时在跑）或 running 执行行（带外 manual 无租约）→ 409，先停后删
     const [live, flying] = await Promise.all([
       tx.task.findFirst({ where: { id, tenantId }, select: { claimedUntil: true } }),
@@ -1093,12 +1096,13 @@ export async function remove(tenantId: string, id: string): Promise<void> {
       where: { taskId: id },
       select: { id: true },
     });
-    // 先清 outbox（FK: run_id → execution），再删 task（onDelete: Cascade 级联 executions）
+    // Explicit child cleanup supports both physical FKs and application-managed relations.
     await tx.emailLog.deleteMany({ where: { runId: { in: executions.map((e) => e.id) } } });
     await tx.webhookDelivery.deleteMany({ where: { runId: { in: executions.map((e) => e.id) } } });
     await tx.$executeRawUnsafe(`DELETE FROM email_log_archive WHERE task_id = ?`, id);
     await tx.$executeRawUnsafe(`DELETE FROM webhook_delivery_archive WHERE task_id = ?`, id);
     await tx.$executeRawUnsafe(`DELETE FROM task_execution_archive WHERE task_id = ?`, id);
+    await tx.taskExecution.deleteMany({ where: { taskId: id } });
     return tx.task.deleteMany({ where: { id, tenantId } });
   });
   if (result.count === 0) {

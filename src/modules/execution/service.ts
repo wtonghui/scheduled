@@ -98,7 +98,8 @@ async function createExecution(
     return await prisma.$transaction(async (tx) => {
     // Lock the parent before inserting the FK child. Concurrent inserts would
     // otherwise both hold shared FK locks and deadlock upgrading quota writes.
-    await tx.$queryRaw`SELECT id FROM task WHERE id = ${taskId} FOR UPDATE`;
+    const parents = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM task WHERE id = ${taskId} FOR UPDATE`;
+    if (parents.length === 0) throw new Error(`task ${taskId} not found; execution was not created`);
     const created = await tx.taskExecution.create({
       data: {
         taskId,
@@ -670,7 +671,8 @@ export async function runTaskWithScheduledAt(
         taskAttemptsTotal.inc({ status: terminal });
         const nextToken = randomUUID();
         const next = await prisma.$transaction(async (tx) => {
-          await tx.$queryRaw`SELECT id FROM task WHERE id = ${task.id} FOR UPDATE`;
+          const parents = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM task WHERE id = ${task.id} FOR UPDATE`;
+          if (parents.length === 0) throw new Error(`task ${task.id} not found; retry was not created`);
           const ended = await tx.taskExecution.updateMany({
           where: { id: execution.id, status: "running" },
           data: {

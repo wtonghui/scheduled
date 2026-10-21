@@ -252,3 +252,18 @@ it("rejects unknown foreign-key modes", async () => {
   const { directory, query } = await fixture([]);
   await expect(applyMigrations({ query }, directory, { foreignKeyMode: "offf" })).rejects.toThrow(/foreign.key.*mode/i);
 });
+
+it("application mode refuses orphan data rather than hiding it behind a successful recovery", async () => {
+  const { directory, query } = await legacyInit();
+  const original = query.getMockImplementation()!;
+  query.mockImplementation(async (sql: string) => sql.includes("invalid_count") ? [[{ invalid_count: 1 }]] : original(sql));
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).rejects.toThrow(/invalid references/i);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+});
+
+it("application mode blocks unsupported inline foreign keys before executing business DDL", async () => {
+  const { directory, query } = await fixture([]);
+  await writeFile(join(directory, "001", "migration.sql"), "CREATE TABLE child (id INT, FOREIGN KEY (id) REFERENCES parent(id));");
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "application" })).rejects.toThrow(/unsupported foreign key DDL/i);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("CREATE TABLE child") || sql.startsWith("INSERT INTO"))).toBe(false);
+});

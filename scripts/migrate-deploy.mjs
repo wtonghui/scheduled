@@ -11,8 +11,16 @@ const checksum = (sql) => createHash("sha256").update(sql).digest("hex");
 const legacyChecksum = (sql) => createHash("sha512").update(sql).digest("hex").slice(0, 64);
 const normalizeRow = (row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k.toLowerCase(), v]));
 const isLegacyInitFailure = (row) => row.migration_name === "20260820072048_init"
-  && row.finished_at && Number(row.applied_steps_count) === 0
   && /REFERENCES command denied to user/i.test(row.logs ?? "");
+const foreignKeyPattern = () => /ALTER TABLE `([^`]+)` ADD CONSTRAINT `([^`]+)` FOREIGN KEY \(`([^`]+)`\) REFERENCES `([^`]+)`\(`([^`]+)`\) ON DELETE (RESTRICT|CASCADE) ON UPDATE (CASCADE);/g;
+
+function migrationSql(sql, foreignKeyMode) {
+  if (foreignKeyMode === "database") return sql;
+  const result = sql.replace(foreignKeyPattern(), "");
+  const statements = result.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, "");
+  if (/\bFOREIGN\s+KEY\b/i.test(statements)) throw new Error("unsupported foreign key DDL in application mode; migration must separate standalone FK statements");
+  return result;
+}
 const ownerMigration = "20260824015447_add_task_owner_token";
 const attachmentMigration = "20261019100000_add_email_attachment_filename";
 const recoveryKind = (row) => {
@@ -24,8 +32,7 @@ const recoveryKind = (row) => {
 
 // Only the original init has all CREATE TABLE statements before its FK statements.
 // Never replay its CREATE TABLE section against a database containing user data.
-async function recoverLegacyInit(conn, { name, sql, previous }) {
-  if (previous.checksum !== legacyChecksum(sql)) throw new Error(`cannot automatically recover non-legacy migration ${name}`);
+async function recoverLegacyInit(conn, { name, sql, previous }, foreignKeyMode) {
   const tables = [...sql.matchAll(/CREATE TABLE `([^`]+)` \(([\s\S]*?)\) DEFAULT/g)];
   const keys = [...sql.matchAll(/ALTER TABLE `([^`]+)` ADD CONSTRAINT `([^`]+)` FOREIGN KEY \(`([^`]+)`\) REFERENCES `([^`]+)`\(`([^`]+)`\) ON DELETE (RESTRICT|CASCADE) ON UPDATE (CASCADE);/g)]
     .map(([statement, table, constraint, column, parent, parentColumn, onDelete, onUpdate]) => ({
@@ -41,11 +48,11 @@ async function recoverLegacyInit(conn, { name, sql, previous }) {
       if (!columns.has(`${table}.${column}`)) throw new Error(`cannot recover ${name}: missing base column ${table}.${column}`);
     }
   }
-  await ensureForeignKeys(conn, keys, name);
+  await ensureForeignKeys(conn, keys, name, foreignKeyMode);
   await resolveRecoveredMigration(conn, { name, sql, previous });
 }
 
-async function ensureForeignKeys(conn, keys, name) {
+async function ensureForeignKeys(conn, keys, name, foreignKeyMode) {
   const readKeys = async () => {
     const [rows] = await conn.query(`SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME,
       k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE
@@ -67,6 +74,16 @@ async function ensureForeignKeys(conn, keys, name) {
       throw new Error(`foreign key definition mismatch: ${key.table_name}.${key.constraint_name}`);
     }
     if (!found.length) missing.push(key);
+  }
+  if (foreignKeyMode === "application") {
+    for (const key of keys) {
+      const [rows] = await conn.query(`SELECT COUNT(*) AS invalid_count FROM \`${key.table_name}\` child
+        LEFT JOIN \`${key.referenced_table_name}\` parent ON child.\`${key.column_name}\` = parent.\`${key.referenced_column_name}\`
+        WHERE child.\`${key.column_name}\` IS NOT NULL AND parent.\`${key.referenced_column_name}\` IS NULL`);
+      if (Number(normalizeRow(rows[0]).invalid_count) !== 0) throw new Error(`cannot recover ${name}: invalid references for ${key.constraint_name}; application mode does not delete orphan data`);
+    }
+    console.warn(`[migrate] ${name}: application-managed relationships; ${missing.length} missing foreign key(s) intentionally not created; data references verified`);
+    return;
   }
   console.log(`[migrate] recovering ${name}: ${missing.length} missing foreign key(s); existing tables are preserved`);
   for (const key of missing) {
@@ -104,7 +121,7 @@ function matchesVarchar(column, nullable) {
     && Number(column.character_maximum_length) === 191 && column.is_nullable === nullable;
 }
 
-async function recoverOwner(conn, migration) {
+async function recoverOwner(conn, migration, foreignKeyMode) {
   const columns = await readColumns(conn);
   const owner = columns.find((c) => c.table_name === "task" && c.column_name === "owner_token_id");
   if (!matchesVarchar(owner, "NO")) throw new Error("cannot recover owner_token_id: missing column or definition mismatch; existing task ownership was not changed");
@@ -128,7 +145,7 @@ async function recoverOwner(conn, migration) {
     statement: "ALTER TABLE `task` ADD CONSTRAINT `task_owner_token_id_fkey` FOREIGN KEY (`owner_token_id`) REFERENCES `api_token`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE;",
     table_name: "task", constraint_name: "task_owner_token_id_fkey", column_name: "owner_token_id",
     referenced_table_name: "api_token", referenced_column_name: "id", delete_rule: "RESTRICT", update_rule: "CASCADE",
-  }], migration.name);
+  }], migration.name, foreignKeyMode);
   await resolveRecoveredMigration(conn, migration);
 }
 
@@ -148,8 +165,9 @@ async function ensureAttachmentColumns(conn) {
   if (tables.some((table) => !matchesVarchar(find(verified, table), "YES"))) throw new Error("attachment_filename verification failed; migration history unchanged");
 }
 
-export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "strict" } = {}) {
+export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "strict", foreignKeyMode = "database" } = {}) {
   if (!["strict", "legacy"].includes(historyMode)) throw new Error(`invalid migration history mode: ${historyMode}; expected strict or legacy`);
+  if (!["database", "application"].includes(foreignKeyMode)) throw new Error(`invalid foreign-key mode: ${foreignKeyMode}; expected database or application`);
   const [lock] = await conn.query("SELECT GET_LOCK(?, 30) AS acquired", [lockName]);
   if (Number(lock[0]?.acquired ?? lock[0]?.ACQUIRED) !== 1) throw new Error("could not acquire migration deployment lock");
   try {
@@ -182,7 +200,8 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       if (previous && ![checksum(sql), legacyChecksum(sql)].includes(previous.checksum)) {
         throw new Error(`checksum mismatch for applied migration ${name}`);
       }
-      migrations.push({ name, sql, previous });
+      // Validate unsupported DDL before any historical repair or new migration.
+      migrations.push({ name, sql, previous, executableSql: migrationSql(sql, foreignKeyMode) });
     }
     for (const name of history.keys()) {
       if (!names.includes(name)) throw new Error(`applied migration ${name} is missing from this release`);
@@ -203,8 +222,8 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
         console.warn(`[migrate] legacy mode: skipping recorded historical failure ${migration.name}; original error record preserved, missing foreign keys are NOT repaired`);
       } else if (migration.previous) {
         const kind = recoveryKind(migration.previous);
-        if (kind === "init") await recoverLegacyInit(conn, migration);
-        if (kind === "owner") await recoverOwner(conn, migration);
+        if (kind === "init") await recoverLegacyInit(conn, migration, foreignKeyMode);
+        if (kind === "owner") await recoverOwner(conn, migration, foreignKeyMode);
         if (kind === "attachment") {
           await ensureAttachmentColumns(conn);
           await resolveRecoveredMigration(conn, migration);
@@ -212,14 +231,14 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       }
     }
     let applied = 0;
-    for (const { name, sql, previous } of migrations) {
+    for (const { name, sql, previous, executableSql } of migrations) {
       if (previous) continue;
       const id = randomUUID();
       console.log(`[migrate] applying ${name} ...`);
       await conn.query("INSERT INTO `_prisma_migrations` (id, checksum, migration_name, applied_steps_count) VALUES (?, ?, ?, 0)", [id, checksum(sql), name]);
       try {
         if (name === attachmentMigration) await ensureAttachmentColumns(conn);
-        else await conn.query(sql);
+        else if (executableSql.trim()) await conn.query(executableSql);
         await conn.query("UPDATE `_prisma_migrations` SET finished_at = CURRENT_TIMESTAMP(3), applied_steps_count = 1 WHERE id = ?", [id]);
         applied += 1;
       } catch (error) {
@@ -242,9 +261,12 @@ async function main() {
     timezone: url.searchParams.get("timezone") ?? "Z", multipleStatements: true, connectTimeout: 30000,
   });
   try {
-    const count = await applyMigrations(conn, migrationsDirectory, {
+    const policy = {
       historyMode: process.env.MIGRATION_HISTORY_MODE ?? "strict",
-    });
+      foreignKeyMode: process.env.MIGRATION_FOREIGN_KEY_MODE ?? "database",
+    };
+    console.log(`[migrate] history_mode=${policy.historyMode}, foreign_key_mode=${policy.foreignKeyMode}`);
+    const count = await applyMigrations(conn, migrationsDirectory, policy);
     console.log(`[migrate] applied ${count} new migration(s)`);
   } finally { await conn.end(); }
 }

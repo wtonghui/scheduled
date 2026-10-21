@@ -38,6 +38,8 @@ entrypoint 默认只启动服务。旧的“容器启动顺便迁移/seed”流�
 
 初始化外键、Token 归属外键及重复附件字段的完整定向恢复步骤见
 [三条历史迁移错误恢复](migration-recovery-2026-10-21.md)。这些恢复需要严格模式；兼容模式仅用于保持旧启动行为。
+账号权限固定且没有 REFERENCES 时，使用 `MIGRATION_FOREIGN_KEY_MODE=application`、
+`MIGRATION_HISTORY_MODE=strict`，由应用维护关联，不需要授权；不要切换为 legacy 来代替结构恢复。
 
 如需保持旧部署“有历史记录就跳过，未记录的新迁移照常执行”的行为，可显式设置：
 
