@@ -98,11 +98,16 @@ export default function TasksPage() {
 
   const toggle = async (task: TaskItem) => {
     try {
-      await api.patch(`/api/v1/tasks/${task.id}`, {
+      const updated = await api.patch<TaskItem>(`/api/v1/tasks/${task.id}`, {
         version: task.version,
         enabled: !task.enabled,
       });
-      toast(task.enabled ? "已停用任务" : "已启用任务", "success");
+      toast(
+        updated.data.enabled
+          ? "已启用任务"
+          : task.enabled ? "已停用任务" : "没有可用的未来执行时间，任务保持停用",
+        updated.data.enabled || task.enabled ? "success" : "info",
+      );
       load();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : String(err));

@@ -151,14 +151,13 @@ describe("notification outbox + relays", () => {
     const payload = JSON.parse(webhookHits[0]!.body) as {
       status: string;
       runId: string;
-      nextRunAt: string | null;
-      disabledReason: string | null;
+      result: { nextRunAt: string | null; disabledReason: string | null };
     };
     expect(payload.status).toBe("succeeded");
     expect(payload.runId).toBe(outcome.executionId);
     // 重复任务：下次触发非空（北京时间 ISO），未停用原因 null
-    expect(typeof payload.nextRunAt).toBe("string");
-    expect(payload.disabledReason).toBeNull();
+    expect(typeof payload.result.nextRunAt).toBe("string");
+    expect(payload.result.disabledReason).toBeNull();
 
     // 幂等：再次跑中继 → 0 新投递
     expect(await runEmailRelayOnce(20)).toBe(0);

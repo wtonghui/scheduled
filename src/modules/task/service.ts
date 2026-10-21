@@ -1055,6 +1055,12 @@ export async function update(
       ...(nextRunAt !== undefined && { nextRunAt }),
     },
     data.version,
+    {
+      action: data.enabled === true && !existing.enabled
+        ? "resume"
+        : data.enabled === false && existing.enabled ? "pause" : "update",
+      actorId: opts.actorTokenId ?? null,
+    },
   );
   if (!row) {
     throw new AppError(404, "NOT_FOUND", "task not found");
@@ -1118,7 +1124,9 @@ export async function remove(tenantId: string, id: string): Promise<void> {
     });
     // Explicit child cleanup supports both physical FKs and application-managed relations.
     await tx.emailLog.deleteMany({ where: { runId: { in: executions.map((e) => e.id) } } });
-    await tx.webhookDelivery.deleteMany({ where: { runId: { in: executions.map((e) => e.id) } } });
+    await tx.webhookDelivery.deleteMany({
+      where: { OR: [{ taskId: id }, { runId: { in: executions.map((e) => e.id) } }] },
+    });
     await tx.$executeRawUnsafe(`DELETE FROM email_log_archive WHERE task_id = ?`, id);
     await tx.$executeRawUnsafe(`DELETE FROM webhook_delivery_archive WHERE task_id = ?`, id);
     await tx.$executeRawUnsafe(`DELETE FROM task_execution_archive WHERE task_id = ?`, id);

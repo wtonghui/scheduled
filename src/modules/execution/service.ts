@@ -23,7 +23,7 @@ import {
   prepareNotificationOutbox,
   writePreparedOutbox,
 } from "@/modules/notification/service";
-import { buildWebhookPayload } from "@/modules/webhook/service";
+import { buildEventPayload, buildWebhookPayload, executionEventId } from "@/modules/webhook/service";
 import { Prisma } from "@prisma/client";
 import { type TaskExecutorInput, getExecutor } from "./registry";
 
@@ -208,18 +208,32 @@ function degradedWebhook(
       durationMs: fields.durationMs,
       nextRunAt: notifyCtx.nextRunAt ? toBeijingIso(notifyCtx.nextRunAt) : null,
       disabledReason: notifyCtx.disabledReason ?? null,
+      enabled: notifyCtx.enabled ?? null,
+      disabledAt: notifyCtx.disabledAt?.toISOString() ?? null,
+      version: notifyCtx.version ?? null,
+      degraded: true,
       ...(errorMessage ? { error: { message: errorMessage } } : {}),
     }) as Prisma.InputJsonValue;
   } catch {
     // 时间格式化极端失败时的最后底线：裸字符串载荷，总能 JSON 化
-    payload = {
+    payload = buildEventPayload({
+      event: "execution.completed",
+      eventId: executionEventId(String(summary.executionId)),
+      occurredAt: new Date().toISOString(),
       runId: String(summary.executionId),
       taskId: String(summary.taskId),
       taskName: String(summary.taskName),
       status: String(summary.status),
-      degraded: true,
+      result: {
+        scheduledAt: null, startedAt: null, finishedAt: null, durationMs: null,
+        nextRunAt: null, disabledAt: null, data: null,
+        enabled: notifyCtx.enabled ?? null,
+        version: notifyCtx.version ?? null,
+        disabledReason: notifyCtx.disabledReason ?? null,
+        degraded: true,
+      },
       ...(errorMessage ? { error: { message: String(errorMessage) } } : {}),
-    } as Prisma.InputJsonValue;
+    });
   }
   return { url: notifyCtx.webhookUrl, payload };
 }
@@ -329,12 +343,15 @@ async function finalizeExecution(
     result: executorResult,
   };
   // 终态快照：领取时 next_run_at 已推进、停用原因已写入，读行即得下次触发与停用状态；
-  // 读失败降级 null（只影响 webhook payload 两字段，绝不阻塞终态落库）
+  // 读失败降级 null（只影响 webhook 的任务状态快照，绝不阻塞终态落库）
   const taskState = await prisma.task
-    .findUnique({ where: { id: task.id }, select: { nextRunAt: true, disabledReason: true } })
+    .findUnique({ where: { id: task.id }, select: { nextRunAt: true, disabledReason: true, enabled: true, disabledAt: true, version: true } })
     .catch(() => null);
   notifyCtx.nextRunAt = taskState?.nextRunAt ?? null;
   notifyCtx.disabledReason = taskState?.disabledReason ?? null;
+  notifyCtx.enabled = taskState?.enabled ?? null;
+  notifyCtx.disabledAt = taskState?.disabledAt ?? null;
+  notifyCtx.version = taskState?.version ?? null;
   // 终态意图冻结：按当时的 ctx + 结果判定这次该不该发（与 prepare 门控同口径），
   // 与任务事后改配置解耦，期望列同时当审计。
   const statusKey = fields.status === "succeeded" ? "succeeded" : "failed";

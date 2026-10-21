@@ -17,23 +17,68 @@ export interface RunResultPayload {
   nextRunAt: string | null;
   /** 停用原因（未停用=null）：manual / run_once_done / ends_at / max_runs / no_future_schedule / unknown */
   disabledReason: string | null;
+  enabled?: boolean | null;
+  disabledAt?: string | null;
+  version?: number | null;
+  degraded?: boolean;
   error?: unknown;
   result?: unknown;
 }
 
-export function buildWebhookPayload(input: RunResultPayload): Prisma.InputJsonValue {
+export interface WebhookEventInput {
+  event: "task.updated" | "execution.completed";
+  eventId: string;
+  occurredAt: string;
+  taskId: string;
+  taskName: string;
+  runId?: string | null;
+  status: string;
+  error?: unknown;
+  result?: unknown;
+}
+
+/** Stable across rendering fallbacks and delivery retries. */
+export function executionEventId(runId: string): string {
+  return `execution:${runId}`;
+}
+
+/** Both event kinds use exactly the same keys; absent values are explicit. */
+export function buildEventPayload(input: WebhookEventInput): Prisma.InputJsonObject {
   return {
-    runId: input.runId,
+    event: input.event,
+    eventId: input.eventId,
+    occurredAt: input.occurredAt,
     taskId: input.taskId,
     taskName: input.taskName,
+    runId: input.runId ?? null,
     status: input.status,
-    scheduledAt: input.scheduledAt,
-    startedAt: input.startedAt,
-    finishedAt: input.finishedAt,
-    durationMs: input.durationMs,
-    nextRunAt: input.nextRunAt,
-    disabledReason: input.disabledReason,
-    ...(input.error !== undefined ? { error: input.error } : {}),
-    ...(input.result !== undefined ? { result: input.result } : {}),
-  } as Prisma.InputJsonValue;
+    error: input.error ?? null,
+    result: input.result ?? null,
+  } as Prisma.InputJsonObject;
+}
+
+export function buildWebhookPayload(input: RunResultPayload): Prisma.InputJsonObject {
+  return buildEventPayload({
+    event: "execution.completed",
+    eventId: executionEventId(input.runId),
+    occurredAt: input.finishedAt ?? new Date().toISOString(),
+    taskId: input.taskId,
+    taskName: input.taskName,
+    runId: input.runId,
+    status: input.status,
+    error: input.error,
+    result: {
+      scheduledAt: input.scheduledAt,
+      startedAt: input.startedAt,
+      finishedAt: input.finishedAt,
+      durationMs: input.durationMs,
+      nextRunAt: input.nextRunAt,
+      disabledReason: input.disabledReason,
+      disabledAt: input.disabledAt ?? null,
+      enabled: input.enabled ?? null,
+      version: input.version ?? null,
+      degraded: input.degraded ?? false,
+      data: input.result ?? null,
+    },
+  });
 }

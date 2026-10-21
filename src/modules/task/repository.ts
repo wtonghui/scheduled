@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { AppError } from "@/lib/errors";
 import type { Prisma } from "@prisma/client";
+import { changedTaskFields, enqueueTaskUpdated } from "../webhook/task-events";
 
 /**
  * Task 仓储：全部查询强制 `tenant_id` 过滤（FR-015 多租户隔离）。
@@ -169,22 +170,34 @@ export async function updateTaskWithVersion(
   id: string,
   data: Prisma.TaskUpdateInput,
   expectedVersion: number,
+  event?: { action: "update" | "pause" | "resume"; actorId: string | null },
 ): Promise<TaskProjection | null> {
-  const result = await prisma.task.updateMany({
-    where: { id, tenantId, version: expectedVersion },
-    data: {
-      ...data,
-      version: { increment: 1 },
-    },
-  });
-  if (result.count === 0) {
-    const exists = await prisma.task.findFirst({ where: { id, tenantId }, select: { id: true } });
-    if (!exists) {
-      throw new AppError(404, "NOT_FOUND", "task not found");
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRawUnsafe(
+      "SELECT id FROM task WHERE id = ? AND tenant_id = ? FOR UPDATE", id, tenantId,
+    );
+    const before = await tx.task.findFirst({ where: { id, tenantId }, select: TASK_SELECT });
+    const result = await tx.task.updateMany({
+      where: { id, tenantId, version: expectedVersion },
+      data: { ...data, version: { increment: 1 } },
+    });
+    if (result.count === 0) {
+      const exists = await tx.task.findFirst({ where: { id, tenantId }, select: { id: true } });
+      if (!exists) throw new AppError(404, "NOT_FOUND", "task not found");
+      throw new AppError(409, "VERSION_CONFLICT", "task was modified concurrently");
     }
-    throw new AppError(409, "VERSION_CONFLICT", "task was modified concurrently");
-  }
-  return prisma.task.findFirst({ where: { id, tenantId }, select: TASK_SELECT });
+    const after = await tx.task.findFirst({ where: { id, tenantId }, select: TASK_SELECT });
+    if (before && after && event) {
+      await enqueueTaskUpdated(
+        tx,
+        { ...after, tenantId },
+        event.action,
+        changedTaskFields(before, after),
+        event.actorId,
+      );
+    }
+    return after;
+  });
 }
 
 export async function deleteTaskByTenant(tenantId: string, id: string): Promise<boolean> {

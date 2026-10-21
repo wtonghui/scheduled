@@ -123,6 +123,7 @@ const EXECUTION_COLS = [
 
 const WEBHOOK_COLS = [
   "id",
+  "event_id",
   "run_id",
   "tenant_id",
   "webhook_url",
@@ -173,9 +174,9 @@ export async function runArchiveOnce(now = new Date()): Promise<ArchiveSummary[]
           insertCols: `${WEBHOOK_COLS}, task_id`,
           selectCols: `${WEBHOOK_COLS.split(", ")
             .map((c) => `webhook_delivery.${c.trim()}`)
-            .join(", ")}, task_execution.task_id`,
+            .join(", ")}, COALESCE(webhook_delivery.task_id, task_execution.task_id)`,
           fromJoin:
-            "webhook_delivery JOIN task_execution ON task_execution.id = webhook_delivery.run_id",
+            "webhook_delivery LEFT JOIN task_execution ON task_execution.id = webhook_delivery.run_id",
           statusPredicate: "webhook_delivery.status = 'sent'",
           createdAtCol: "webhook_delivery.created_at",
           cutoff,

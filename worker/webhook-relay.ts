@@ -315,8 +315,7 @@ export async function runWebhookRelayOnce(limit = config.RELAY_BATCH_SIZE): Prom
       }
 
       // 复用签名前的原始 body，确保 HMAC 覆盖投递字节。
-      // Webhook V3：固定密钥（TASK_CALLBACK_SIGN_SECRET）签名，只发两头；
-      // 无密钥即裸发（与 http 执行器一致，X-Execution-Id 也不附带）。
+      // 执行通知沿用签名和真实 runId；任务更新无 runId，以 eventId 填充兼容头。
       const body = typeof row.payload === "string" ? row.payload : JSON.stringify(row.payload);
       const signSecret = config.TASK_CALLBACK_SIGN_SECRET;
       const extraHeaders: Record<string, string> = {};
@@ -324,7 +323,11 @@ export async function runWebhookRelayOnce(limit = config.RELAY_BATCH_SIZE): Prom
       if (signSecret) {
         signature = buildTaskSignature(signSecret, Math.floor(Date.now() / 1000), body);
         extraHeaders["x-scheduled-signature"] = signature;
-        extraHeaders["x-execution-id"] = row.runId;
+        if (row.runId) extraHeaders["x-execution-id"] = row.runId;
+      }
+      if (row.eventId) {
+        extraHeaders["x-event-id"] = row.eventId;
+        if (!row.runId) extraHeaders["x-execution-id"] = row.eventId;
       }
 
       const res = await postWebhook(row.webhookUrl, body, extraHeaders);

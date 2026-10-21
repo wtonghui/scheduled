@@ -28,6 +28,8 @@ const EMAIL_SELECT = {
 
 const WEBHOOK_SELECT = {
   id: true,
+  eventId: true,
+  taskId: true,
   runId: true,
   webhookUrl: true,
   status: true,
@@ -107,7 +109,7 @@ export async function listWebhookDeliveries(
   pageSize: number,
   systemUserId?: string,
 ) {
-  // webhook_delivery 通过 run_id 关联 execution → task（跨租户 404）
+  // 独立任务事件按 task_id，执行通知按 run_id 关联；两种均按租户隔离。
   const task = await prisma.task.findFirst({
     where: { id: taskId, tenantId },
     select: { id: true },
@@ -121,7 +123,7 @@ export async function listWebhookDeliveries(
   });
   const where: Prisma.WebhookDeliveryWhereInput = {
     tenantId,
-    runId: { in: executions.map((e) => e.id) },
+    OR: [{ taskId }, { runId: { in: executions.map((e) => e.id) } }],
     ...(systemUserId ? { systemUserId } : {}),
   };
   const [rows, total] = await prisma.$transaction([

@@ -160,7 +160,12 @@ export default function TaskDetailPage() {
         version: task.version,
       });
       setTask(updated.data);
-      toast(`已保存（version → ${updated.data.version}）`, "success");
+      setEnabled(updated.data.enabled);
+      const stayedDisabled = enabled && !updated.data.enabled;
+      toast(
+        stayedDisabled ? "没有可用的未来执行时间，任务保持停用" : `已保存（version → ${updated.data.version}）`,
+        stayedDisabled ? "info" : "success",
+      );
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 409) {
         setError("版本冲突：任务已被其他人修改，请刷新后重试");

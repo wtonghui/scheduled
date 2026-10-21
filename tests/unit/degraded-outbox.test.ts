@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildDegradedOutbox } from "../../src/modules/execution/service";
 import type { NotifyContext, RunSummary } from "../../src/modules/notification/service";
+import { buildWebhookPayload } from "../../src/modules/webhook/service";
 
 /**
  * 降级通知兜底（删自愈补单的前提）：纯字符串拼接，永不抛；
@@ -58,9 +59,51 @@ describe("buildDegradedOutbox never throws", () => {
   });
 
   it("webhookExpected=false 或无 url 时无回调部分", () => {
-    const out = buildDegradedOutbox(ctx({ webhookUrl: null }), summary(), fields, null, true, false);
+    const out = buildDegradedOutbox(
+      ctx({ webhookUrl: null }),
+      summary(),
+      fields,
+      null,
+      true,
+      false,
+    );
     expect(out.email?.subject).toBeTruthy();
     expect(out.webhook).toBeUndefined();
+  });
+
+  it("keeps the common event schema even when timestamp formatting fails", () => {
+    const out = buildDegradedOutbox(
+      ctx(),
+      summary({ scheduledAt: new Date("invalid") }),
+      fields,
+      "boom",
+      false,
+      true,
+    );
+    const payload = out.webhook?.payload;
+    expect(payload).toMatchObject({
+      event: "execution.completed",
+      eventId: "execution:exec-1",
+      runId: "exec-1",
+      result: { degraded: true },
+      error: { message: "boom" },
+    });
+    expect(Object.keys(payload ?? {}).sort()).toEqual(
+      Object.keys(
+        buildWebhookPayload({
+          runId: "exec-1",
+          taskId: "task-1",
+          taskName: "nightly",
+          status: "succeeded",
+          scheduledAt: fields.startedAt.toISOString(),
+          startedAt: fields.startedAt.toISOString(),
+          finishedAt: fields.finishedAt.toISOString(),
+          durationMs: 1000,
+          nextRunAt: null,
+          disabledReason: null,
+        }),
+      ).sort(),
+    );
   });
 
   it("任务名含 HTML 标签被转义且不抛，失败带 error 行", () => {

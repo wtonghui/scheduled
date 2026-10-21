@@ -197,7 +197,9 @@ model ApiToken {
 
 model WebhookDelivery {
   id            BigInt        @id @default(autoincrement())
-  runId         String        @unique @map("run_id") @db.VarChar(255)
+  runId         String?       @unique @map("run_id") @db.VarChar(255)
+  eventId       String?       @unique @map("event_id") @db.VarChar(191)
+  taskId        String?       @map("task_id") @db.VarChar(191)
   tenantId      String        @map("tenant_id")
   webhookUrl    String        @map("webhook_url") @db.Text
   payload       Json
@@ -213,11 +215,12 @@ model WebhookDelivery {
   systemUserId String?       @map("system_user_id") @db.VarChar(191) // 系统内用户标识
   createdAt     DateTime      @default(now()) @map("created_at") @db.DateTime(6)
   updatedAt     DateTime      @updatedAt @map("updated_at") @db.DateTime(6)
-  execution     TaskExecution @relation(fields: [runId], references: [id])
+  execution     TaskExecution? @relation(fields: [runId], references: [id])
   tenant        Tenant        @relation(fields: [tenantId], references: [id])
 
   @@index([status, nextRetryAt])
   @@index([tenantId])
+  @@index([taskId])
   @@map("webhook_delivery")
 }
 

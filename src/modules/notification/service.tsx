@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { renderTemplate } from "@/lib/template";
 import { TaskCompleteEmail } from "@/mail/emails/TaskCompleteEmail";
-import { buildWebhookPayload } from "@/modules/webhook/service";
+import { buildWebhookPayload, executionEventId } from "@/modules/webhook/service";
 import type { Prisma } from "@prisma/client";
 import { render } from "@react-email/render";
 
@@ -26,6 +26,9 @@ export interface NotifyContext {
   nextRunAt?: Date | null;
   /** 停用原因快照（未停用=null） */
   disabledReason?: string | null;
+  enabled?: boolean | null;
+  disabledAt?: Date | null;
+  version?: number | null;
   /** AES 加密后的 HMAC 密钥快照（中继解密后验签；任务被删仍可投递）。 */
   webhookSecretBytes: Uint8Array | null;
   /** 系统内用户标识（外部接入系统具体用户），用于通知归属追溯。 */
@@ -636,6 +639,9 @@ export async function prepareNotificationOutbox(
         durationMs: summary.durationMs,
         nextRunAt: ctx.nextRunAt ? toBeijingIso(ctx.nextRunAt) : null,
         disabledReason: ctx.disabledReason ?? null,
+        enabled: ctx.enabled ?? null,
+        disabledAt: ctx.disabledAt?.toISOString() ?? null,
+        version: ctx.version ?? null,
         ...(summary.errorMessage ? { error: { message: summary.errorMessage } } : {}),
       }) as Prisma.InputJsonValue,
     };
@@ -675,6 +681,8 @@ export async function writePreparedOutbox(
     await client.webhookDelivery.create({
       data: {
         runId: summary.executionId,
+        eventId: executionEventId(summary.executionId),
+        taskId: ctx.taskId,
         tenantId: ctx.tenantId,
         webhookUrl: prepared.webhook.url,
         payload: prepared.webhook.payload,
