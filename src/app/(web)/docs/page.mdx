@@ -217,7 +217,7 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 |------|------|------|
 | `id` | string | 投递记录 id |
 | `runId` | string \| null | 执行通知关联的运行 id；任务更新事件为 `null` |
-| `eventId` | string \| null | 任务更新事件的幂等标识；执行通知为 `null` |
+| `eventId` | string \| null | 新通知的事件幂等标识；旧执行通知可能为 `null` |
 | `taskId` | string \| null | 独立任务事件关联的任务 id；历史执行通知可能为 `null` |
 | `webhookUrl` | string | 回调地址 |
 | `status` | string | `pending` / `in_progress` / `sent` / `failed` / `dead` |
@@ -835,7 +835,7 @@ curl -X PATCH http://localhost:3000/api/v1/tasks/<task-id> \
 
 配置了 `webhookUrl` 的任务，每个终态（成功/失败，含超时与死信归一）必向其发起 `POST`——**只看 url 有无，不看 `notifyOn` / `recipients`**（后两者只控制邮件）。不配则不发。
 
-任务配置修改、暂停、恢复和调度器自动停用时，也会向更新后的 `webhookUrl` 发送 `event="task.updated"`。恢复时发现单次执行时间已过，会发送 `status="disabled"`、`error.code="NO_FUTURE_SCHEDULE"`、`result.disabledReason="no_future_schedule"`，不会补跑。创建、删除、没有实际变化的保存以及租约续期不产生此事件；清除 `webhookUrl` 后不再发送更新通知。任务更新通知不包含任务 payload、请求头或密钥。
+Webhook 只在两种情况下生成：用户通过更新接口实际修改任务配置或启停状态（`task.updated`），以及任务实际执行得到最终结果（`execution.completed`，包含定时执行和手动执行）。到点领取、调度器自动停用、漏执行审计、租约续期、创建、删除和没有实际变化的保存均不独立生成通知。恢复时发现单次执行时间已过，会在本次更新通知中发送 `status="disabled"`、`error.code="NO_FUTURE_SCHEDULE"`、`disabledReason="no_future_schedule"`，不会补跑。清除 `webhookUrl` 后不再发送更新通知。任务更新通知不包含任务 payload、请求头或密钥。
 
 ```json
 {
@@ -851,17 +851,20 @@ curl -X PATCH http://localhost:3000/api/v1/tasks/<task-id> \
 }
 ```
 
-`result.action` 为 `update` / `pause` / `resume` / `auto_stop`；任务状态使用 `status="enabled"` 或 `"disabled"`。正常编辑、暂停和自动停用的 `error=null`，尝试恢复后仍被判停用时 `error` 携带原因。任务更新与通知入队同事务提交，投递失败沿用现有重试和死信机制。此事件以 `eventId` 去重，请求头带 `X-Event-Id: <eventId>`，并以同一 `eventId` 填充 `X-Execution-Id` 兼容头；该值不表示实际发生过执行，请求体 `runId` 仍为 `null`。签名规则与执行通知一致。投递可能重复、乱序，接收方应幂等处理并在需要最新状态时查询任务详情。`result.version` 是配置版本，自动停用不增加该版本。一次性任务被领取时就可能产生自动停用事件，执行结果另行发送。
+`result.action` 为 `update` / `pause` / `resume`。正常编辑和暂停的 `error=null`，尝试恢复后仍被判停用时 `error` 携带原因。任务更新与通知入队同事务提交，投递失败沿用现有重试和死信机制。此事件以 `eventId` 去重，请求头带 `X-Event-Id: <eventId>`，并以同一 `eventId` 填充 `X-Execution-Id` 兼容头；该值不表示实际发生过执行，请求体 `runId` 仍为 `null`。签名规则与执行通知一致。投递可能重复、乱序，接收方应幂等处理并在需要最新状态时查询任务详情。`result.version` 是配置版本，自动停用不增加该版本。一次性任务领取时更新数据库为停用态，但此时不发送通知；执行结束时仅发一条执行通知，携带最终停用状态和原因。
+
+两类通知的顶层 `status` 含义完全相同：`enabled` 表示任务仍启用、允许继续调度，`disabled` 表示任务已停用。它不表示一次 HTTP 执行的成功或失败，也不表示某个请求当前是否仍在执行。`disabledReason` 仅表示任务停用原因：启用时为 `null`，停用时为实际原因（历史缺失原因用 `unknown`）。执行成败放在 `result.executionStatus`，不再写入顶层 `status`。执行通知在终态和 outbox 同一事务内锁定并读取任务行，保证启停状态、停用原因和下次运行时间来自同一份实际状态。通知描述的是事件保存时的状态；后续投递重试不改写已保存的 body。
 
 两类通知的顶层统一为 `event`、`eventId`、`occurredAt`、`taskId`、`taskName`、`runId`、`status`、`scheduledAt`、`startedAt`、`finishedAt`、`durationMs`、`nextRunAt`、`disabledReason`、`error`、`result`。执行通知的计划时间、开始时间、结束时间、耗时、下次触发时间和停用原因全部保留原有顶层读取路径，并与 `result` 内同名字段值一致；无值时为 `null`。`event` 为 `task.updated` 或 `execution.completed`，统一用 `eventId` 去重。任务更新未发生实际执行，`runId` 和上述四个执行时间/耗时字段均为 `null`，`nextRunAt`、`disabledReason` 仍反映任务实际状态。其他业务详情放入 `result`；无错误时 `error=null`。`occurredAt` 为事件发生时间，执行通知使用执行结束时间。所有时间均为 ISO 8601 格式，可能带 `Z` 或时区偏移。
 
 ```json
 { "event": "execution.completed", "eventId": "execution:exXXXX", "occurredAt": "2026-08-24T09:00:01.040+08:00",
-  "taskId": "tkXXXX", "taskName": "每日对账", "runId": "exXXXX", "status": "succeeded", "error": null,
+  "taskId": "tkXXXX", "taskName": "每日对账", "runId": "exXXXX", "status": "enabled", "error": null,
   "nextRunAt": "2026-08-25T09:00:00.000+08:00", "disabledReason": null,
   "scheduledAt": "2026-08-24T09:00:00.000+08:00", "startedAt": "2026-08-24T09:00:00.120+08:00",
   "finishedAt": "2026-08-24T09:00:01.040+08:00", "durationMs": 920,
   "result": {
+    "executionStatus": "succeeded",
     "scheduledAt": "2026-08-24T09:00:00.000+08:00", "startedAt": "2026-08-24T09:00:00.120+08:00",
     "finishedAt": "2026-08-24T09:00:01.040+08:00", "durationMs": 920,
     "nextRunAt": "2026-08-25T09:00:00.000+08:00", "disabledReason": null, "disabledAt": null,
@@ -869,7 +872,7 @@ curl -X PATCH http://localhost:3000/api/v1/tasks/<task-id> \
   } }
 ```
 
-执行失败时 `error` 为 `{ "message": "<错误摘要>" }`，正常时为 `null`；执行事件的 `status` 取值 `succeeded | failed | dead`。`nextRunAt` 为下次触发时间（无后续运行则 `null`），`disabledReason` 为停用原因（未停用则 `null`）。`result.enabled`、`result.version` 是任务最终状态快照，读取失败时为 `null`。`result.degraded=true` 表示使用了降级通知，`result.data` 保留给可选的业务结果，当前执行通知默认为 `null`。计划时间、开始时间、结束时间、耗时、下次触发时间和停用原因同时保留在顶层和 `result` 内，旧接收端无需调整这些字段的读取路径。已入队的历史通知保留原有请求体，不在重试时改写格式；旧格式执行通知可能没有 `event` / `eventId`，兼容期可回退到 `runId` 去重。
+执行失败时 `error` 为 `{ "message": "<错误摘要>" }`，正常时为 `null`；`result.executionStatus` 取值 `succeeded | failed | dead`。即使执行失败，任务仍启用时顶层仍是 `status="enabled"`、`disabledReason=null`；单次任务成功结束后顶层是 `status="disabled"`、`disabledReason="run_once_done"`。`nextRunAt` 为下次触发时间（无后续运行则 `null`）。`result.enabled`、`result.version` 是任务最终状态快照。读取最终任务状态失败时不提交不准确的通知，终态和通知入队一同回滚并按原有机制重试。`result.degraded=true` 表示使用了降级通知，`result.data` 保留给可选的业务结果，当前执行通知默认为 `null`。计划时间、开始时间、结束时间、耗时、下次触发时间和停用原因同时保留在顶层和 `result` 内，旧接收端无需调整这些字段的读取路径。已入队的历史通知保留原有请求体，不在重试时改写格式，可能含旧 `status` 语义或已经入队的自动停用事件；新规则仅作用于新生成的通知。旧格式执行通知可能没有 `event` / `eventId`，兼容期可回退到 `runId` 去重。
 
 **签名**：两类新通知均带 `X-Event-Id: <eventId>`。配置签名密钥时带 `X-Scheduled-Signature: t=<unix>,v1=<hex>`（对 `t + "." + 原始请求体` 做 HMAC-SHA256，密钥为 `TASK_CALLBACK_SIGN_SECRET`），执行通知同时保留 `X-Execution-Id: <runId>`。执行通知未配置签名密钥时继续不附带 `X-Execution-Id`；任务更新通知无论是否配置签名密钥，均以 `eventId` 填充该兼容头。服务端未配密钥时无签名头。`t` 防重放（容忍 5 分钟），`v1` 防伪造；per-task 的 `webhookSecret` 已退场，不再按任务签发密钥。
 

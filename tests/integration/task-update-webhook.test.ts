@@ -5,6 +5,7 @@ import { prisma } from "../../src/lib/db";
 import { registerDefaultExecutors } from "../../src/modules/execution/register";
 import { runTaskWithScheduledAt } from "../../src/modules/execution/service";
 import { listWebhookDeliveries } from "../../src/modules/notification/repository";
+import * as notifications from "../../src/modules/notification/service";
 import * as tasks from "../../src/modules/task/service";
 import { buildTaskSignature } from "../../src/modules/webhook/signature";
 import * as taskEvents from "../../src/modules/webhook/task-events";
@@ -29,7 +30,7 @@ beforeAll(async () => {
     });
     req.on("end", () => {
       hits.push({ body, headers: req.headers });
-      res.statusCode = failNext ? 500 : 200;
+      res.statusCode = req.url?.endsWith("/execute-fail") ? 400 : failNext ? 500 : 200;
       failNext = false;
       res.end();
     });
@@ -56,6 +57,28 @@ async function create(name: string, webhookUrl: string | null = url) {
     recipients: [],
     webhookUrl: webhookUrl ?? undefined,
   });
+}
+
+async function runManual(taskId: string) {
+  const task = await prisma.task.findUniqueOrThrow({ where: { id: taskId } });
+  return runTaskWithScheduledAt(
+    {
+      id: task.id,
+      taskName: task.name,
+      tenantId,
+      taskType: task.taskType,
+      payload: task.payload as Record<string, unknown>,
+      payloadSecrets: task.payloadSecrets,
+      timeoutMs: task.timeoutMs,
+      maxAttempts: task.maxAttempts,
+      recipients: [],
+      notifyOn: [],
+      webhookUrl: task.webhookUrl,
+      webhookSecret: null,
+    },
+    new Date(),
+    "manual",
+  );
 }
 
 it("notifies pause and expired resume with the persisted state, without executing", async () => {
@@ -175,7 +198,7 @@ it("rolls back the task update when outbox persistence fails", async () => {
   });
 });
 
-it("emits one auto-stop event when a single-run tick is missed", async () => {
+it("does not notify when a single-run tick is missed without execution", async () => {
   const task = await create("missed-once");
   await prisma.task.update({
     where: { id: task.id },
@@ -184,11 +207,10 @@ it("emits one auto-stop event when a single-run tick is missed", async () => {
   await claimDueItems("task-event-worker", 60, 200);
   await claimDueItems("task-event-worker", 60, 200);
   const rows = await prisma.webhookDelivery.findMany({ where: { taskId: task.id } });
-  expect(rows).toHaveLength(1);
-  expect(rows[0].payload).toMatchObject({
-    status: "disabled",
-    error: null,
-    result: { action: "auto_stop", disabledReason: "missed" },
+  expect(rows).toHaveLength(0);
+  expect(await prisma.task.findUnique({ where: { id: task.id } })).toMatchObject({
+    enabled: false,
+    disabledReason: "missed",
   });
 });
 
@@ -215,7 +237,7 @@ it("notifies a successful resume and only the winning concurrent update", async 
   });
 });
 
-it("notifies automatic single-run completion, quota exhaustion and end-window expiry once", async () => {
+it("does not notify for scheduler claims, quota exhaustion or end-window expiry", async () => {
   for (const reason of ["run_once_done", "max_runs", "ends_at"] as const) {
     const task = await create(`auto-${reason}`);
     const [clock] = await prisma.$queryRaw<Array<{ now: Date }>>`SELECT NOW(3) AS now`;
@@ -230,11 +252,10 @@ it("notifies automatic single-run completion, quota exhaustion and end-window ex
     });
     await Promise.all([claimDueItems("auto-a", 60, 200), claimDueItems("auto-b", 60, 200)]);
     const rows = await prisma.webhookDelivery.findMany({ where: { taskId: task.id } });
-    expect(rows).toHaveLength(1);
-    expect(rows[0].payload).toMatchObject({
-      status: "disabled",
-      error: null,
-      result: { action: "auto_stop", disabledReason: reason },
+    expect(rows).toHaveLength(0);
+    expect(await prisma.task.findUnique({ where: { id: task.id } })).toMatchObject({
+      enabled: false,
+      disabledReason: reason,
     });
     // The claim reserves the single run; do not leave a lease blocking cleanup.
     await prisma.task.update({
@@ -316,9 +337,14 @@ it("delivers task updates and execution results with the same shape and event he
     event: "execution.completed",
     eventId: completed.eventId,
     runId: execution.executionId,
-    status: "succeeded",
+    status: "enabled",
     error: null,
-    result: { enabled: true, version: updated.version, durationMs: expect.any(Number) },
+    result: {
+      enabled: true,
+      version: updated.version,
+      durationMs: expect.any(Number),
+      executionStatus: "succeeded",
+    },
   });
   expect(update.payload).toMatchObject({
     event: "task.updated",
@@ -341,4 +367,112 @@ it("delivers task updates and execution results with the same shape and event he
     expect(JSON.parse(hit.body).eventId).toBe(row.eventId);
     expect(hit.headers["x-execution-id"]).toBe(row.runId ?? row.eventId);
   }
+});
+
+it("editing a recurring task to single-run emits only its update and final run event", async () => {
+  registerDefaultExecutors();
+  const task = await tasks.create(tenantId, tokenId, {
+    name: "repeat-to-once",
+    scheduleIntervalSeconds: 3600,
+    taskType: "noop",
+    payload: {},
+    recipients: [],
+    webhookUrl: url,
+  });
+  await runManual(task.id);
+  expect(await prisma.webhookDelivery.findMany({ where: { taskId: task.id } })).toHaveLength(1);
+  const [clock] = await prisma.$queryRaw<Array<{ now: Date }>>`SELECT NOW(3) AS now`;
+  await tasks.update(tenantId, task.id, {
+    runAt: new Date(Math.max(Date.now(), clock.now.getTime()) + 3600000).toISOString(),
+    version: task.version,
+  });
+  await prisma.task.update({
+    where: { id: task.id },
+    data: { nextRunAt: new Date(clock.now.getTime() - 1000) },
+  });
+  const claims = await claimDueItems("single-run-notify", 60, 200);
+  const item = claims.find((claim) => claim.kind === "scheduled" && claim.task.id === task.id);
+  if (!item || item.kind !== "scheduled") throw new Error("single-run task not claimed");
+  expect(await prisma.webhookDelivery.count({ where: { taskId: task.id } })).toBe(2);
+  await runTaskWithScheduledAt(item.task, item.scheduledAt, "scheduled", {
+    executionId: item.executionId,
+    claimToken: item.claimToken,
+  });
+  const rows = await prisma.webhookDelivery.findMany({
+    where: { taskId: task.id },
+    orderBy: { id: "asc" },
+  });
+  expect(rows).toHaveLength(3);
+  expect(rows[0].payload).toMatchObject({
+    event: "execution.completed",
+    status: "enabled",
+    disabledReason: null,
+  });
+  expect(rows[1].payload).toMatchObject({
+    event: "task.updated",
+    status: "enabled",
+    disabledReason: null,
+  });
+  expect(rows[2].payload).toMatchObject({
+    event: "execution.completed",
+    status: "disabled",
+    disabledReason: "run_once_done",
+    result: { executionStatus: "succeeded", disabledReason: "run_once_done" },
+  });
+  await prisma.task.update({
+    where: { id: task.id },
+    data: { claimedUntil: null, claimedBy: null },
+  });
+});
+
+it("a failed execution does not disable an enabled task", async () => {
+  registerDefaultExecutors();
+  const task = await tasks.create(tenantId, tokenId, {
+    name: "failed-but-enabled",
+    scheduleIntervalSeconds: 3600,
+    taskType: "http",
+    payload: { url: `${url}/execute-fail` },
+    maxAttempts: 0,
+    recipients: [],
+    webhookUrl: url,
+  });
+  await runManual(task.id);
+  const row = await prisma.webhookDelivery.findFirstOrThrow({ where: { taskId: task.id } });
+  expect(row.payload).toMatchObject({
+    event: "execution.completed",
+    status: "enabled",
+    disabledReason: null,
+    error: { message: expect.any(String) },
+    result: { executionStatus: "failed", enabled: true },
+  });
+});
+
+it("run notification uses the latest task state if it changes while rendering", async () => {
+  registerDefaultExecutors();
+  const task = await create("pause-during-render");
+  const prepare = notifications.prepareNotificationOutbox;
+  vi.spyOn(notifications, "prepareNotificationOutbox").mockImplementationOnce(
+    async (ctx, summary) => {
+      const prepared = await prepare(ctx, summary);
+      await tasks.update(tenantId, task.id, { enabled: false, version: task.version });
+      return prepared;
+    },
+  );
+  await runManual(task.id);
+  const rows = await prisma.webhookDelivery.findMany({
+    where: { taskId: task.id },
+    orderBy: { id: "asc" },
+  });
+  expect(rows).toHaveLength(2);
+  expect(rows[0].payload).toMatchObject({
+    event: "task.updated",
+    status: "disabled",
+    disabledReason: "manual",
+  });
+  expect(rows[1].payload).toMatchObject({
+    event: "execution.completed",
+    status: "disabled",
+    disabledReason: "manual",
+    result: { executionStatus: "succeeded", enabled: false, disabledReason: "manual" },
+  });
 });

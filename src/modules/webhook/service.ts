@@ -1,3 +1,4 @@
+import { toBeijingIso } from "@/lib/datetime";
 import type { Prisma } from "@prisma/client";
 
 /**
@@ -8,6 +9,7 @@ export interface RunResultPayload {
   runId: string;
   taskId: string;
   taskName: string;
+  /** Internal execution outcome; emitted as result.executionStatus, never top-level status. */
   status: string;
   scheduledAt: string;
   startedAt: string | null;
@@ -32,7 +34,7 @@ export interface WebhookEventInput {
   taskId: string;
   taskName: string;
   runId?: string | null;
-  status: string;
+  status: "enabled" | "disabled" | null;
   error?: unknown;
   result?: unknown;
   nextRunAt?: string | null;
@@ -46,6 +48,51 @@ export interface WebhookEventInput {
 /** Stable across rendering fallbacks and delivery retries. */
 export function executionEventId(runId: string): string {
   return `execution:${runId}`;
+}
+
+export function taskStateFields(enabled: boolean, disabledReason: string | null) {
+  return {
+    status: enabled ? ("enabled" as const) : ("disabled" as const),
+    disabledReason: enabled ? null : (disabledReason ?? "unknown"),
+  };
+}
+
+/** Rebind run metadata under the task row lock immediately before enqueueing. */
+export function withWebhookTaskState(
+  payload: Prisma.InputJsonValue,
+  state: {
+    enabled: boolean;
+    disabledReason: string | null;
+    nextRunAt: Date | null;
+    disabledAt: Date | null;
+    version: number;
+  },
+  executionStatus: string,
+): Prisma.InputJsonObject {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("execution webhook payload must be an object");
+  }
+  const fields = taskStateFields(state.enabled, state.disabledReason);
+  const object = payload as Prisma.InputJsonObject;
+  const nextRunAt = state.enabled && state.nextRunAt ? toBeijingIso(state.nextRunAt) : null;
+  const result =
+    object.result && typeof object.result === "object" && !Array.isArray(object.result)
+      ? (object.result as Prisma.InputJsonObject)
+      : {};
+  return {
+    ...object,
+    ...fields,
+    nextRunAt,
+    result: {
+      ...result,
+      executionStatus,
+      enabled: state.enabled,
+      disabledReason: fields.disabledReason,
+      nextRunAt,
+      disabledAt: state.enabled ? null : (state.disabledAt?.toISOString() ?? null),
+      version: state.version,
+    },
+  };
 }
 
 /** Both event kinds use exactly the same keys; absent values are explicit. */
@@ -70,6 +117,11 @@ export function buildEventPayload(input: WebhookEventInput): Prisma.InputJsonObj
 }
 
 export function buildWebhookPayload(input: RunResultPayload): Prisma.InputJsonObject {
+  const fields =
+    input.enabled == null
+      ? { status: null, disabledReason: input.disabledReason }
+      : taskStateFields(input.enabled, input.disabledReason);
+  const nextRunAt = input.enabled === false ? null : input.nextRunAt;
   return buildEventPayload({
     event: "execution.completed",
     eventId: executionEventId(input.runId),
@@ -77,21 +129,21 @@ export function buildWebhookPayload(input: RunResultPayload): Prisma.InputJsonOb
     taskId: input.taskId,
     taskName: input.taskName,
     runId: input.runId,
-    status: input.status,
-    nextRunAt: input.nextRunAt,
-    disabledReason: input.disabledReason,
+    ...fields,
+    nextRunAt,
     scheduledAt: input.scheduledAt,
     startedAt: input.startedAt,
     finishedAt: input.finishedAt,
     durationMs: input.durationMs,
     error: input.error,
     result: {
+      executionStatus: input.status,
       scheduledAt: input.scheduledAt,
       startedAt: input.startedAt,
       finishedAt: input.finishedAt,
       durationMs: input.durationMs,
-      nextRunAt: input.nextRunAt,
-      disabledReason: input.disabledReason,
+      nextRunAt,
+      disabledReason: fields.disabledReason,
       disabledAt: input.disabledAt ?? null,
       enabled: input.enabled ?? null,
       version: input.version ?? null,

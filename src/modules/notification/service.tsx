@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { renderTemplate } from "@/lib/template";
 import { TaskCompleteEmail } from "@/mail/emails/TaskCompleteEmail";
-import { buildWebhookPayload, executionEventId } from "@/modules/webhook/service";
+import { buildWebhookPayload, executionEventId, withWebhookTaskState } from "@/modules/webhook/service";
 import type { Prisma } from "@prisma/client";
 import { render } from "@react-email/render";
 
@@ -678,6 +678,12 @@ export async function writePreparedOutbox(
     });
   }
   if (prepared.webhook) {
+    await client.$queryRawUnsafe("SELECT id FROM task WHERE id = ? FOR UPDATE", ctx.taskId);
+    const state = await client.task.findUnique({
+      where: { id: ctx.taskId },
+      select: { enabled: true, disabledReason: true, nextRunAt: true, disabledAt: true, version: true },
+    });
+    if (!state) throw new Error(`task ${ctx.taskId} not found; webhook state cannot be determined`);
     await client.webhookDelivery.create({
       data: {
         runId: summary.executionId,
@@ -685,7 +691,7 @@ export async function writePreparedOutbox(
         taskId: ctx.taskId,
         tenantId: ctx.tenantId,
         webhookUrl: prepared.webhook.url,
-        payload: prepared.webhook.payload,
+        payload: withWebhookTaskState(prepared.webhook.payload, state, summary.status),
         webhookSecret: ctx.webhookSecretBytes ? new Uint8Array(ctx.webhookSecretBytes) : null,
         status: "pending",
         maxAttempts: 5,

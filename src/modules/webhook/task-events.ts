@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { decryptJson } from "@/lib/crypto";
 import type { Prisma } from "@prisma/client";
-import { buildEventPayload } from "./service";
+import { buildEventPayload, taskStateFields } from "./service";
 
 export const TASK_EVENT_SELECT = {
   id: true,
@@ -22,12 +22,13 @@ type TaskState = Prisma.TaskGetPayload<{ select: typeof TASK_EVENT_SELECT }>;
 export async function enqueueTaskUpdated(
   tx: Prisma.TransactionClient,
   task: TaskState,
-  action: "update" | "pause" | "resume" | "auto_stop",
+  action: "update" | "pause" | "resume",
   changedFields: string[],
   actorId: string | null,
 ): Promise<void> {
   if (!task.webhookUrl?.trim() || changedFields.length === 0) return;
   const eventId = randomUUID();
+  const fields = taskStateFields(task.enabled, task.disabledReason);
   await tx.webhookDelivery.create({
     data: {
       eventId,
@@ -41,9 +42,9 @@ export async function enqueueTaskUpdated(
         occurredAt: new Date().toISOString(),
         taskId: task.id,
         taskName: task.name,
-        status: task.enabled ? "enabled" : "disabled",
+        status: fields.status,
         nextRunAt: task.nextRunAt?.toISOString() ?? null,
-        disabledReason: task.disabledReason,
+        disabledReason: fields.disabledReason,
         error:
           action === "resume" && !task.enabled
             ? {
@@ -59,31 +60,13 @@ export async function enqueueTaskUpdated(
           actorId,
           changedFields,
           version: task.version,
-          disabledReason: task.disabledReason,
+          disabledReason: fields.disabledReason,
           disabledAt: task.disabledAt?.toISOString() ?? null,
           nextRunAt: task.nextRunAt?.toISOString() ?? null,
         },
       }),
     },
   });
-}
-
-/** Called only after a guarded scheduler write won, while its row lock is held. */
-export async function enqueueAutoStop(
-  tx: Prisma.TransactionClient,
-  taskId: string,
-  actorId: string,
-): Promise<void> {
-  const task = await tx.task.findUnique({ where: { id: taskId }, select: TASK_EVENT_SELECT });
-  if (task && !task.enabled) {
-    await enqueueTaskUpdated(
-      tx,
-      task,
-      "auto_stop",
-      ["enabled", "disabledReason", "nextRunAt"],
-      actorId,
-    );
-  }
 }
 
 function canonical(value: unknown): string {

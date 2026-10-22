@@ -156,7 +156,8 @@ describe("notification outbox + relays", () => {
       scheduledAt: string; startedAt: string | null; finishedAt: string | null; durationMs: number | null;
       result: { nextRunAt: string | null; disabledReason: string | null; scheduledAt: string; startedAt: string | null; finishedAt: string | null; durationMs: number | null };
     };
-    expect(payload.status).toBe("succeeded");
+    expect(payload.status).toBe("enabled");
+    expect(payload.result).toHaveProperty("executionStatus", "succeeded");
     expect(payload.runId).toBe(outcome.executionId);
     // 重复任务：下次触发非空（北京时间 ISO），未停用原因 null
     expect(typeof payload.result.nextRunAt).toBe("string");

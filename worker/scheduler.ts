@@ -9,7 +9,6 @@ import { logger } from "../src/lib/logger";
 import { orphanReconciledTotal, taskClaimDurationMs } from "../src/lib/metrics";
 import { buildNotifyConfigSnapshot } from "../src/modules/notification/service";
 import type { RunTaskDefinition } from "../src/modules/execution/service";
-import { enqueueAutoStop } from "../src/modules/webhook/task-events";
 
 /**
  * 调度器（research.md §2 / FR-005/FR-014/FR-012）：
@@ -329,7 +328,6 @@ async function skipMissedPlan(
     },
   });
   if (changed.count === 0) return;
-  if (!advanceTo) await enqueueAutoStop(tx, row.id, workerId);
   await tx.taskExecution.create({ data: {
     taskId: row.id, idempotencyKey: `${row.id}:${tick.toISOString()}:missed`,
     scheduledAt: tick, attempt: 1, trigger: "missed", status: "skipped", finishedAt: now,
@@ -396,7 +394,7 @@ async function settleFailedClaim(plan: DuePlan, workerId: string): Promise<void>
       return; // 被别实例推进/停用/删除：不管
     }
     if (fresh.maxRuns != null && Number(fresh.consumedRuns ?? 0) >= Number(fresh.maxRuns)) {
-      const changed = await tx.task.updateMany({
+      await tx.task.updateMany({
         where: { id: row.id, nextRunAt: tick },
         data: {
           nextRunAt: null,
@@ -406,11 +404,10 @@ async function settleFailedClaim(plan: DuePlan, workerId: string): Promise<void>
           disabledBy: workerId,
         },
       });
-      if (changed.count) await enqueueAutoStop(tx, row.id, workerId);
       return;
     }
     if (fresh.endsAt && tick.getTime() > fresh.endsAt.getTime()) {
-      const changed = await tx.task.updateMany({
+      await tx.task.updateMany({
         where: { id: row.id, nextRunAt: tick },
         data: {
           nextRunAt: null,
@@ -420,7 +417,6 @@ async function settleFailedClaim(plan: DuePlan, workerId: string): Promise<void>
           disabledBy: workerId,
         },
       });
-      if (changed.count) await enqueueAutoStop(tx, row.id, workerId);
     }
     // 租约竞输：下轮再领
   });
@@ -512,14 +508,13 @@ export async function claimDueItems(
       }
       if (plan.action === "disable") {
         // 停用条件写时重验（READ 快照可能已过期：用户放宽 endsAt/maxRuns 后谓词不成立则 0 行跳过，下轮正常领取）
-        const changed = await tx.$executeRaw(
+        await tx.$executeRaw(
           Prisma.sql`UPDATE task SET next_run_at = NULL, enabled = 0,
               disabled_reason = ${plan.stopReason}, disabled_at = NOW(), disabled_by = ${workerId}
             WHERE id = ${plan.row.id} AND next_run_at = ${plan.tick}
             AND ((max_runs IS NOT NULL AND consumed_runs >= max_runs)
               OR (ends_at IS NOT NULL AND ${plan.tick} > ends_at))`,
         );
-        if (changed) await enqueueAutoStop(tx, plan.row.id, workerId);
         continue;
       }
       // 归属判定：谓词全中才命中；被别实例抢先则 affectedRows=0 → settle 定夺
@@ -528,7 +523,6 @@ export async function claimDueItems(
         failures.push(plan);
         continue;
       }
-      if (!plan.advanceTo) await enqueueAutoStop(tx, plan.row.id, workerId);
       items.push({
         kind: "scheduled",
         task: toTaskDefinition(plan.row),
@@ -550,14 +544,13 @@ export async function claimDueItems(
       }
       if (plan.action === "disable") {
         // 同上：停用条件写时重验，用户放宽配置后 0 行跳过
-        const changed = await tx.$executeRaw(
+        await tx.$executeRaw(
           Prisma.sql`UPDATE task SET next_run_at = NULL, enabled = 0,
               disabled_reason = ${plan.stopReason}, disabled_at = NOW(), disabled_by = ${workerId}
             WHERE id = ${row.id} AND next_run_at = ${tick}
             AND ((max_runs IS NOT NULL AND consumed_runs >= max_runs)
               OR (ends_at IS NOT NULL AND ${tick} > ends_at))`,
         );
-        if (changed) await enqueueAutoStop(tx, row.id, workerId);
         continue;
       }
       if (row.overlapPolicy === "run") {
@@ -586,7 +579,6 @@ export async function claimDueItems(
           failures.push(plan);
           continue;
         }
-        if (!advanceTo) await enqueueAutoStop(tx, row.id, workerId);
         items.push({
           kind: "scheduled",
           task: toTaskDefinition(row),
@@ -612,7 +604,6 @@ export async function claimDueItems(
         failures.push(plan);
         continue;
       }
-      if (!advanceTo) await enqueueAutoStop(tx, row.id, workerId);
       const kind = row.overlapPolicy === "queue" ? "queued" : "skipped";
       const status = row.overlapPolicy === "queue" ? "pending" : "skipped";
       // 排队合并（A1 keep-newest）：新 tick 到达前把该任务更早的未领排队行翻成 skipped，
@@ -837,11 +828,10 @@ export async function advanceMissedRuns(
           // 写时重验：快照过期（用户放宽 maxRuns）或 tick 已被推进则 0 行跳过。
           if (task.maxRuns != null && Number(task.consumedRuns ?? 0) >= Number(task.maxRuns)) {
             await prisma.$transaction(async (tx) => {
-              const changed = await tx.$executeRaw`UPDATE task SET next_run_at = NULL, enabled = 0,
+              await tx.$executeRaw`UPDATE task SET next_run_at = NULL, enabled = 0,
                 disabled_reason = 'max_runs', disabled_at = NOW(), disabled_by = ${actorId}
               WHERE id = ${task.id} AND next_run_at = ${tick}
                 AND max_runs IS NOT NULL AND consumed_runs >= max_runs`;
-              if (changed) await enqueueAutoStop(tx, task.id, actorId);
             });
             return;
           }
@@ -853,11 +843,10 @@ export async function advanceMissedRuns(
               return;
             }
             await prisma.$transaction(async (tx) => {
-              const changed = await tx.$executeRaw`UPDATE task SET next_run_at = NULL, enabled = 0,
+              await tx.$executeRaw`UPDATE task SET next_run_at = NULL, enabled = 0,
                 disabled_reason = 'ends_at', disabled_at = NOW(), disabled_by = ${actorId}
               WHERE id = ${task.id} AND next_run_at = ${tick}
                 AND ends_at IS NOT NULL AND ${tick} > ends_at`;
-              if (changed) await enqueueAutoStop(tx, task.id, actorId);
             });
             return;
           }
@@ -882,7 +871,6 @@ export async function advanceMissedRuns(
                 disabledBy: actorId,
               },
             });
-            if (changed.count) await enqueueAutoStop(tx, task.id, actorId);
             if (changed.count) await tx.taskExecution.create({ data: {
               taskId: task.id, idempotencyKey: `${task.id}:${tick.toISOString()}:missed`,
               scheduledAt: tick, attempt: 1, trigger: "missed", status: "skipped", finishedAt: now,
