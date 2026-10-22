@@ -35,6 +35,12 @@ export interface WebhookEventInput {
   status: string;
   error?: unknown;
   result?: unknown;
+  nextRunAt?: string | null;
+  disabledReason?: string | null;
+  scheduledAt?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  durationMs?: number | null;
 }
 
 /** Stable across rendering fallbacks and delivery retries. */
@@ -52,6 +58,12 @@ export function buildEventPayload(input: WebhookEventInput): Prisma.InputJsonObj
     taskName: input.taskName,
     runId: input.runId ?? null,
     status: input.status,
+    nextRunAt: input.nextRunAt ?? null,
+    disabledReason: input.disabledReason ?? null,
+    scheduledAt: input.scheduledAt ?? null,
+    startedAt: input.startedAt ?? null,
+    finishedAt: input.finishedAt ?? null,
+    durationMs: input.durationMs ?? null,
     error: input.error ?? null,
     result: input.result ?? null,
   } as Prisma.InputJsonObject;
@@ -66,6 +78,12 @@ export function buildWebhookPayload(input: RunResultPayload): Prisma.InputJsonOb
     taskName: input.taskName,
     runId: input.runId,
     status: input.status,
+    nextRunAt: input.nextRunAt,
+    disabledReason: input.disabledReason,
+    scheduledAt: input.scheduledAt,
+    startedAt: input.startedAt,
+    finishedAt: input.finishedAt,
+    durationMs: input.durationMs,
     error: input.error,
     result: {
       scheduledAt: input.scheduledAt,

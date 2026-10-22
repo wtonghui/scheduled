@@ -42,6 +42,8 @@ export async function enqueueTaskUpdated(
         taskId: task.id,
         taskName: task.name,
         status: task.enabled ? "enabled" : "disabled",
+        nextRunAt: task.nextRunAt?.toISOString() ?? null,
+        disabledReason: task.disabledReason,
         error:
           action === "resume" && !task.enabled
             ? {

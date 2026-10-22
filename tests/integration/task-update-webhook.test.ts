@@ -87,6 +87,8 @@ it("notifies pause and expired resume with the persisted state, without executin
     event: "task.updated",
     status: "disabled",
     error: { code: "NO_FUTURE_SCHEDULE", message: expect.any(String) },
+    nextRunAt: null,
+    disabledReason: "no_future_schedule",
     result: {
       action: "resume",
       disabledReason: "no_future_schedule",
@@ -207,6 +209,8 @@ it("notifies a successful resume and only the winning concurrent update", async 
   expect(rows[1].payload).toMatchObject({
     status: "enabled",
     error: null,
+    nextRunAt: expect.any(String),
+    disabledReason: null,
     result: { action: "resume", disabledReason: null },
   });
 });
@@ -214,7 +218,8 @@ it("notifies a successful resume and only the winning concurrent update", async 
 it("notifies automatic single-run completion, quota exhaustion and end-window expiry once", async () => {
   for (const reason of ["run_once_done", "max_runs", "ends_at"] as const) {
     const task = await create(`auto-${reason}`);
-    const tick = new Date(Date.now() - 1000);
+    const [clock] = await prisma.$queryRaw<Array<{ now: Date }>>`SELECT NOW(3) AS now`;
+    const tick = new Date(clock.now.getTime() - 1000);
     await prisma.task.update({
       where: { id: task.id },
       data: {
@@ -319,6 +324,10 @@ it("delivers task updates and execution results with the same shape and event he
     event: "task.updated",
     runId: null,
     status: "enabled",
+    scheduledAt: null,
+    startedAt: null,
+    finishedAt: null,
+    durationMs: null,
     result: { action: "update" },
   });
   await prisma.webhookDelivery.updateMany({

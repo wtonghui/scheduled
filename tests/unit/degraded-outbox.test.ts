@@ -73,7 +73,7 @@ describe("buildDegradedOutbox never throws", () => {
 
   it("keeps the common event schema even when timestamp formatting fails", () => {
     const out = buildDegradedOutbox(
-      ctx(),
+      ctx({ disabledReason: "manual" }),
       summary({ scheduledAt: new Date("invalid") }),
       fields,
       "boom",
@@ -85,7 +85,9 @@ describe("buildDegradedOutbox never throws", () => {
       event: "execution.completed",
       eventId: "execution:exec-1",
       runId: "exec-1",
-      result: { degraded: true },
+      nextRunAt: null,
+      disabledReason: "manual",
+      result: { degraded: true, nextRunAt: null, disabledReason: "manual" },
       error: { message: "boom" },
     });
     expect(Object.keys(payload ?? {}).sort()).toEqual(

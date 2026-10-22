@@ -151,13 +151,25 @@ describe("notification outbox + relays", () => {
     const payload = JSON.parse(webhookHits[0]!.body) as {
       status: string;
       runId: string;
-      result: { nextRunAt: string | null; disabledReason: string | null };
+      nextRunAt: string | null;
+      disabledReason: string | null;
+      scheduledAt: string; startedAt: string | null; finishedAt: string | null; durationMs: number | null;
+      result: { nextRunAt: string | null; disabledReason: string | null; scheduledAt: string; startedAt: string | null; finishedAt: string | null; durationMs: number | null };
     };
     expect(payload.status).toBe("succeeded");
     expect(payload.runId).toBe(outcome.executionId);
     // 重复任务：下次触发非空（北京时间 ISO），未停用原因 null
     expect(typeof payload.result.nextRunAt).toBe("string");
     expect(payload.result.disabledReason).toBeNull();
+    expect(payload.nextRunAt).toBe(payload.result.nextRunAt);
+    expect(payload.disabledReason).toBe(payload.result.disabledReason);
+    expect(typeof payload.scheduledAt).toBe("string");
+    expect(typeof payload.startedAt).toBe("string");
+    expect(typeof payload.finishedAt).toBe("string");
+    expect(typeof payload.durationMs).toBe("number");
+    for (const key of ["scheduledAt", "startedAt", "finishedAt", "durationMs"] as const) {
+      expect(payload[key]).toBe(payload.result[key]);
+    }
 
     // 幂等：再次跑中继 → 0 新投递
     expect(await runEmailRelayOnce(20)).toBe(0);

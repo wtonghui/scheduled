@@ -25,6 +25,8 @@ it("uses the same field set for execution results and task changes", () => {
     taskId: run.taskId,
     taskName: run.taskName,
     status: "disabled",
+    nextRunAt: null,
+    disabledReason: "no_future_schedule",
     error: { code: "NO_FUTURE_SCHEDULE" },
     result: { action: "resume", disabledReason: "no_future_schedule" },
   });
@@ -32,6 +34,8 @@ it("uses the same field set for execution results and task changes", () => {
   expect(update).toMatchObject({
     runId: null,
     status: "disabled",
+    nextRunAt: null,
+    disabledReason: "no_future_schedule",
     error: { code: "NO_FUTURE_SCHEDULE" },
     result: { action: "resume", disabledReason: "no_future_schedule" },
   });
@@ -42,6 +46,8 @@ it("uses the same field set for execution results and task changes", () => {
     result: { scheduledAt: run.scheduledAt, durationMs: 1000, disabledReason: "run_once_done" },
     runId: run.runId,
     status: run.status,
+    nextRunAt: run.nextRunAt,
+    disabledReason: run.disabledReason,
   });
 });
 
@@ -66,6 +72,12 @@ it("exposes only the common envelope at the top level", () => {
       "status",
       "error",
       "result",
+      "nextRunAt",
+      "disabledReason",
+      "scheduledAt",
+      "startedAt",
+      "finishedAt",
+      "durationMs",
     ].sort(),
   );
   expect(
@@ -77,5 +89,33 @@ it("exposes only the common envelope at the top level", () => {
       taskName: "n",
       status: "enabled",
     }),
-  ).toMatchObject({ error: null, result: null, runId: null });
+  ).toMatchObject({
+    error: null,
+    result: null,
+    runId: null,
+    nextRunAt: null,
+    disabledReason: null,
+    scheduledAt: null,
+    startedAt: null,
+    finishedAt: null,
+    durationMs: null,
+  });
+});
+
+it("keeps the legacy top-level schedule fields consistent with execution details", () => {
+  const nextRunAt = "2026-10-22T02:00:00.000Z";
+  const payload = buildWebhookPayload({ ...run, nextRunAt, disabledReason: null });
+  expect(payload).toMatchObject({
+    nextRunAt,
+    disabledReason: null,
+    result: { nextRunAt, disabledReason: null },
+  });
+  for (const key of ["scheduledAt", "startedAt", "finishedAt", "durationMs"] as const) {
+    expect(payload[key]).toBe(run[key]);
+    expect(payload.result).toHaveProperty(key, run[key]);
+  }
+  const zeroDuration = buildWebhookPayload({ ...run, durationMs: 0 });
+  expect(zeroDuration.durationMs).toBe(0);
+  expect(buildWebhookPayload({ ...run, startedAt: null, finishedAt: null }).startedAt).toBeNull();
+  expect(buildWebhookPayload({ ...run, startedAt: null, finishedAt: null }).finishedAt).toBeNull();
 });

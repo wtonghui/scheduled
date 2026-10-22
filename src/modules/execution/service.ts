@@ -224,6 +224,8 @@ function degradedWebhook(
       taskId: String(summary.taskId),
       taskName: String(summary.taskName),
       status: String(summary.status),
+      nextRunAt: null,
+      disabledReason: notifyCtx.disabledReason ?? null,
       result: {
         scheduledAt: null, startedAt: null, finishedAt: null, durationMs: null,
         nextRunAt: null, disabledAt: null, data: null,
