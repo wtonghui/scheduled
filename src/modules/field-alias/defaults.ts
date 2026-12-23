@@ -23,5 +23,6 @@ export const STANDARD_FIELD_ALIASES: readonly FieldAliasSeedEntry[] = [
     field: "frequencyType",
     valueMap: { "1": "一次", "2": "每天", "3": "每周", "4": "每月" },
   },
+  // 邮件上下文中 retentionDays 会自动格式化为「N天」
   { label: "文件保存期限", field: "retentionDays" },
 ];

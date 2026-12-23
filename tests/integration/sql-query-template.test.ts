@@ -4,6 +4,8 @@ import { prisma } from "../../src/lib/db";
 import { runTaskWithScheduledAt } from "../../src/modules/attempt/service";
 import { registerDefaultExecutors } from "../../src/executors/register";
 import * as taskService from "../../src/modules/task/service";
+import { seedFieldAliases } from "../../src/modules/field-alias/seed";
+import { loadFieldAliasesForTokens } from "../../src/modules/field-alias/service";
 import { cleanupTenant, createTestTenant, createTestToken } from "./helpers";
 
 /** 上游冻结包体：成功 code:200 / 失败 code:0（HTTP 恒 200）。 */
@@ -68,6 +70,7 @@ async function loadTaskDef(taskId: string) {
     emailSubjectTemplateFailed: row.emailSubjectTemplateFailed,
     emailBodyTemplateFailed: row.emailBodyTemplateFailed,
     emailAttachmentUrlTemplate: row.emailAttachmentUrlTemplate,
+    fieldAliases: (await loadFieldAliasesForTokens([row.ownerTokenId])).get(row.ownerTokenId) ?? [],
   };
 }
 
@@ -84,6 +87,7 @@ describe("SQL 定时查询邮件模板端到端", () => {
     const tenant = await createTestTenant("sql-template");
     tenantId = tenant.id;
     ownerTokenId = (await createTestToken(tenant.id, ["tasks:read", "tasks:write"], "owner")).id;
+    await seedFieldAliases({ tokenId: ownerTokenId });
   });
 
   afterAll(async () => {
@@ -122,10 +126,12 @@ describe("SQL 定时查询邮件模板端到端", () => {
     expect(emails[0]!.html).toContain("张三");
     expect(emails[0]!.html).toContain("总数：1286 行");
     expect(emails[0]!.html).toContain("1.80 MB");
+    expect(emails[0]!.html).toContain("说明：【SQL定时查询】任务名 · 成功.xlsx");
     expect(emails[0]!.html).toContain("http://www.xxx.com/yyy/zzz");
     expect(emails[0]!.attachmentUrl).toBe(
       "https://minio.example.com/scheduled-task/xxx/result.xlsx",
     );
+    expect(emails[0]!.attachmentFilename).toBe("【SQL定时查询】任务名 · 成功.xlsx");
   });
 
   it("失败：执行 failed，失败模板+失败原因", async () => {

@@ -267,7 +267,7 @@ model EmailLog {
   updatedAt        DateTime      @updatedAt @map("updated_at") @db.DateTime(6)
   systemUserId    String?       @map("system_user_id") @db.VarChar(191) // 系统内用户标识
   attachmentUrl   String?       @map("attachment_url") @db.VarChar(512) // 渲染好的附件下载 URL（来自模板引擎）
-  attachmentFilename String?    @map("attachment_filename") @db.VarChar(191) // 附件展示名（fileName 优先、URL 兜底；渲染时点解出）
+  attachmentFilename String?    @map("attachment_filename") @db.Text // 渲染后的完整文件名，含扩展名
   execution        TaskExecution @relation(fields: [runId], references: [id])
   tenant           Tenant        @relation(fields: [tenantId], references: [id])
 

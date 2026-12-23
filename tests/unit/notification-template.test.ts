@@ -155,11 +155,11 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
     // 只取前 20 行：第 20 行在，第 21 行不在
     expect(out.html).toContain("<td>20</td>");
     expect(out.html).not.toContain("<td>21</td>");
-    expect(out.html).toContain("说明：任务名.xlsx / xlsx / 1.80 MB");
+    expect(out.html).toContain("说明：【SQL定时查询】任务名 · 成功.xlsx / xlsx / 1.80 MB");
     expect(out.html).toContain("http://www.xxx.com/yyy/zzz");
   });
 
-  it("uses taskName + original file extension as the display name in fileDesc", async () => {
+  it("uses rendered subject + original file extension as the display name in fileDesc", async () => {
     const out = await renderTaskEmail(
       {
         ...summary,
@@ -188,9 +188,62 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
       },
     );
 
-    expect(out.html).toContain("说明：每日对账.xlsx / xlsx / 1.80 MB");
+    expect(out.html).toContain("说明：完成.xlsx / xlsx / 1.80 MB");
     expect(out.html).not.toContain("季度报表");
-    expect(out.attachmentFilename).toBe("每日对账.xlsx");
+    expect(out.attachmentFilename).toBe("完成.xlsx");
+  });
+
+  it("keeps the rendered filename when aliases collide with derived file fields", async () => {
+    const out = await renderTaskEmail(summary, {
+      subject: "报表_{任务名称}_{结果总数量}",
+      body: "{文件说明} | {fileDisplayName} | {任务名称}",
+      fieldAliases: [
+        { label: "fileDisplayName", field: "taskName", valueMap: null },
+        { label: "fileDesc", field: "taskName", valueMap: null },
+        ...STANDARD_ALIASES,
+      ],
+    });
+    const name = "报表_每日对账_1286.xlsx";
+    expect(out.attachmentFilename).toBe(name);
+    expect(out.text).toBe(`${name} / xlsx / 1.80 MB | ${name} | 每日对账`);
+  });
+
+  it("shares the full long title and original extension with the body", async () => {
+    const title = "报".repeat(122) + "📊季度汇总表".repeat(19);
+    const out = await renderTaskEmail(summary, {
+      subject: title,
+      body: "{文件说明}",
+      fieldAliases: STANDARD_ALIASES,
+    });
+    const name = `${title}.xlsx`;
+    expect(out.subject).toBe(title);
+    expect(out.attachmentFilename).toBe(name);
+    expect(out.html).toBe(`${name} / xlsx / 1.80 MB`);
+    expect(out.text).toBe(out.html);
+  });
+
+  it("uses the title when only the attachment template supplies a URL", async () => {
+    const out = await renderTaskEmail({ ...summary, result: undefined }, {
+      subject: "日报/明细",
+      body: "{fileDesc}",
+      attachmentUrl: "https://example.com/download/data.csv?token=1",
+    });
+    expect(out.attachmentFilename).toBe("日报_明细.csv");
+    expect(out.text).toBe(out.attachmentFilename);
+  });
+
+  it("still uses rendered title when some placeholders cannot be resolved", async () => {
+    const out = await renderTaskEmail(summary, {
+      subject: "任务名称:{任务名称}_执行频率:{执行频率}_结果总数量:{结果总数量}",
+      body: "说明：{文件说明}",
+      attachmentUrl: "{文件链接}",
+      fieldAliases: STANDARD_ALIASES,
+    });
+    const title = "任务名称:每日对账_执行频率:{执行频率}_结果总数量:1286";
+
+    expect(out.subject).toBe(title);
+    expect(out.attachmentFilename).toBe(`${title}.xlsx`);
+    expect(out.html).toContain(`说明：${title}.xlsx / xlsx / 1.80 MB`);
   });
 
   it("resolves failure reason from outer msg when result is absent", async () => {

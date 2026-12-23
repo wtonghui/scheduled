@@ -27,6 +27,7 @@ const summary = {
       data: {
         executeRate: 1,
         fileSaveDays: 90,
+        retentionDays: 7,
         detail: { rate: 2 },
         rowCount: 1286,
       },
@@ -91,6 +92,19 @@ describe("renderTaskEmail with field aliases (token-scoped)", () => {
     });
     expect(out.subject).toBe("一次 / 1");
     expect(out.html).toContain("翻译：一次，原始：1");
+  });
+
+  it("appends 天 unit to retentionDays in standard 文件保存期限 placeholder", async () => {
+    const aliases: FieldAliasEntry[] = [
+      { label: "文件保存期限", field: "retentionDays", valueMap: null },
+    ];
+    const out = await renderTaskEmail(summary, {
+      subject: "保存期限：{文件保存期限}",
+      body: "文件保存期限：{文件保存期限}",
+      fieldAliases: aliases,
+    });
+    expect(out.subject).toBe("保存期限：7天");
+    expect(out.html).toContain("文件保存期限：7天");
   });
 
   it("keeps placeholder as-is when aliased field is absent from result", async () => {

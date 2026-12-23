@@ -59,8 +59,9 @@ describe("sanitizeAttachmentFilename", () => {
     expect(sanitizeAttachmentFilename("...")).toBe("attachment");
   });
 
-  it("truncates to 128 chars", () => {
-    expect(sanitizeAttachmentFilename(`http://x/${"a".repeat(200)}.pdf`)).toHaveLength(128);
+  it("preserves the full filename from a long URL", () => {
+    const name = `${"a".repeat(300)}.pdf`;
+    expect(sanitizeAttachmentFilename(`http://x/${name}?token=1`)).toBe(name);
   });
 });
 
@@ -325,6 +326,15 @@ describe("resolveAttachment (HEAD content-length gate + href)", () => {
     vi.stubGlobal("fetch", fetchMock);
     const att = await resolveAttachment(FILE_URL, config.ATTACHMENT_INLINE_MAX_BYTES, "数据导出");
     expect(att).toMatchObject({ href: FILE_URL, filename: "数据导出.csv" });
+  });
+
+  it("keeps the full filename and its extension when relaying a long title", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => headResponse({ length: 1024 })));
+    const title = "报".repeat(255);
+    const persisted = resolveAttachmentName(title, FILE_URL);
+    expect(persisted).toBe(`${title}.csv`);
+    const att = await resolveAttachment(FILE_URL, config.ATTACHMENT_INLINE_MAX_BYTES, persisted);
+    expect(att?.filename).toBe(persisted);
   });
 
   it("falls back to URL basename when preferred name absent (href branch)", async () => {

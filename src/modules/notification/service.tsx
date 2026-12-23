@@ -290,6 +290,50 @@ function formatFileSize(value: unknown): string {
   return `${v.toFixed(2)} ${units[u]}`;
 }
 
+/** 文件保存期限（retentionDays）在邮件中统一带「天」单位；已有单位或非标量时保持原值。 */
+function formatRetentionDays(value: unknown): unknown {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? `${value}天` : value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return value;
+    }
+    return trimmed.endsWith("天") ? trimmed : `${trimmed}天`;
+  }
+  return value;
+}
+
+/** 正文和附件使用同一个清洗后的完整展示名。 */
+function applyFileDescription(ctx: Record<string, unknown>, baseName: string, attachmentUrl: string | null) {
+  const upstreamFileName =
+    typeof ctx.fileName === "string" && ctx.fileName.trim() ? ctx.fileName.trim() : null;
+  const upstreamFileType =
+    typeof ctx.fileType === "string" && ctx.fileType.trim() ? ctx.fileType.trim() : null;
+  const fileSizeText =
+    typeof ctx.fileSizeText === "string" && ctx.fileSizeText ? ctx.fileSizeText : "";
+  const fileUrl = typeof ctx.fileUrl === "string" && ctx.fileUrl.trim() ? ctx.fileUrl : null;
+  const hasFileInfo = Boolean(upstreamFileName || upstreamFileType || fileSizeText || fileUrl || attachmentUrl);
+  const fileExtension =
+    (upstreamFileName ? extractFileExtension(upstreamFileName) : "") ||
+    extensionFromFileType(upstreamFileType) ||
+    extensionFromUrl(attachmentUrl) ||
+    extensionFromUrl(fileUrl);
+  // 标题是普通文本，避免清洗时将日期中的斜杠和问号当成 URL 分隔符。
+  const stem = baseName.trim().replace(/[\\/?]/g, "_");
+  const suffix = stem.toLowerCase().endsWith(fileExtension.toLowerCase()) ? "" : fileExtension;
+  const displayFileName = hasFileInfo
+    ? resolveAttachmentName(stem + suffix, attachmentUrl)
+    : null;
+  const fileDescParts = [displayFileName, upstreamFileType, fileSizeText || null].filter(
+    (part): part is string => part != null,
+  );
+  ctx.fileDisplayName = displayFileName;
+  ctx.fileDesc = fileDescParts.length > 0 ? fileDescParts.join(" / ") : null;
+  return displayFileName;
+}
+
 /**
  * JSON 字符串/数组二选一解析：
  * 上游 previewFileds/previewContent 是二次序列化的 JSON 字符串，
@@ -355,6 +399,8 @@ function applyFieldAliases(
   logTag: { taskId?: string; runId?: string },
 ): void {
   for (const alias of aliases ?? []) {
+    // 允许别名读取文件派生字段，但不能反向覆盖它们。
+    if (alias.label === "fileDisplayName" || alias.label === "fileDesc") continue;
     const raw = resolvePath(alias.field, ctx);
     if (raw === undefined) {
       continue;
@@ -438,34 +484,7 @@ function buildTemplateContext(
   const taskName =
     typeof data.taskName === "string" && data.taskName ? data.taskName : summary.taskName;
 
-  // 文件说明：展示文件名 = taskName + 文件后缀（后缀优先取上游 fileName，
-  // 其次 fileType，最后从 fileUrl 路径兜底），再拼接文件格式与人类可读大小，缺啥略啥。
-  const upstreamFileName =
-    typeof data.fileName === "string" && data.fileName.trim() ? data.fileName.trim() : null;
-  const upstreamFileType =
-    typeof data.fileType === "string" && data.fileType.trim() ? data.fileType.trim() : null;
   const fileSizeText = formatFileSize(data.fileSize);
-  const hasFileInfo = Boolean(
-    upstreamFileName ||
-      upstreamFileType ||
-      fileSizeText ||
-      (typeof data.fileUrl === "string" && data.fileUrl.trim()),
-  );
-  const fileExtension =
-    (upstreamFileName ? extractFileExtension(upstreamFileName) : "") ||
-    extensionFromFileType(upstreamFileType) ||
-    extensionFromUrl(data.fileUrl);
-  const displayFileName = hasFileInfo
-    ? `${taskName}${
-        fileExtension && !taskName.toLowerCase().endsWith(fileExtension.toLowerCase())
-          ? fileExtension
-          : ""
-      }`
-    : null;
-  const fileDescParts = [displayFileName, upstreamFileType, fileSizeText || null].filter(
-    (p): p is string => p != null,
-  );
-  const fileDesc = fileDescParts.length > 0 ? fileDescParts.join(" / ") : null;
 
   // 上下文＝引擎派生键（英文，公开契约，见 docs 7.2）+ 上游 data 平铺。
   // 不内置任何中文占位符——业务话术由平台（token）经 field_alias 配置
@@ -485,7 +504,7 @@ function buildTemplateContext(
   //   { "label": "下次执行时间", "field": "nextRunAt" },
   //   { "label": "执行频率",   "field": "frequencyType", "valueMap": { "1": "一次", "2": "每天", "3": "每
   // 周", "4": "每月" } },
-  //   { "label": "文件保存期限", "field": "retentionDays" }
+  //   { "label": "文件保存期限", "field": "retentionDays" }   // retentionDays 输出自动带「天」
   // ]
   const ctx: Record<string, unknown> = {
     ...data,
@@ -502,9 +521,10 @@ function buildTemplateContext(
     previewRowsMail,
     previewNote,
     fileSizeText: fileSizeText || null,
-    fileDisplayName: displayFileName,
-    fileDesc,
   };
+  if (Object.prototype.hasOwnProperty.call(data, "retentionDays")) {
+    ctx.retentionDays = formatRetentionDays(data.retentionDays);
+  }
   // 系统侧下次执行时间（"YYYY-MM-DD HH:mm:ss" 北京时间，人读格式）：显式 null（一次性
   // 跑完/已停）→ 占位符空串；调用方未提供（undefined）→ 不写键，占位符保留原文
   // （与别名"字段缺席"同语义，可发现）。机器解析场景请用 webhook payload 里的
@@ -512,11 +532,6 @@ function buildTemplateContext(
   if (extra?.nextRunAt !== undefined) {
     ctx.nextRunAt = extra.nextRunAt ? toBeijingDateTime(extra.nextRunAt) : null;
   }
-  // 平台别名（token 维度）：中文占位符的唯一来源
-  applyFieldAliases(ctx, extra?.fieldAliases ?? null, {
-    taskId: summary.taskId,
-    runId: summary.executionId,
-  });
   return ctx;
 }
 
@@ -625,7 +640,7 @@ export interface RenderedEmail {
   text: string;
   subject: string;
   attachmentUrl: string | null;
-  /** 附件展示名（fileName 优先、URL 兜底；渲染时点解出落库）。无附件为 null。 */
+  /** 与文件说明共用的展示名，渲染时落库。无附件为 null。 */
   attachmentFilename: string | null;
 }
 
@@ -649,9 +664,25 @@ export async function renderTaskEmail(
   const subjectTemplate = failed
     ? (templates?.subjectFailed ?? templates?.subject)
     : templates?.subject;
-  let subject = subjectTemplate
-    ? renderTemplate(subjectTemplate, ctx, logTag)
-    : emailSubject(summary.taskName, summary.status);
+  const taskName = String(ctx.taskName);
+  const aliases = templates?.fieldAliases ?? [];
+  const fileAliases = aliases.filter(a => a.field === "fileDesc" || a.field === "fileDisplayName");
+  // 标题或下载地址本身引用文件说明时，用任务名打破循环依赖。
+  const inputs = `${subjectTemplate ?? ""} ${templates?.attachmentUrl ?? ""}`;
+  const fileKeys = new Set(["fileDesc", "fileDisplayName", ...fileAliases.map(a => a.label)]);
+  if (Array.from(inputs.matchAll(/\{([^}]+)\}/g)).some(m => fileKeys.has(m[1]!.trim()))) {
+    applyFileDescription(ctx, taskName, null);
+  }
+  applyFieldAliases(ctx, aliases, logTag);
+  const subject = clampEmailSubject(
+    subjectTemplate ? renderTemplate(subjectTemplate, ctx, logTag) : emailSubject(summary.taskName, summary.status),
+    logTag,
+  );
+  const renderedUrl = templates?.attachmentUrl ? renderTemplate(templates.attachmentUrl, ctx, logTag) : null;
+  const attachmentUrl = renderedUrl || (typeof ctx.fileUrl === "string" && ctx.fileUrl ? ctx.fileUrl : null);
+  const baseName = subjectTemplate && subject.trim() ? subject : taskName;
+  const displayName = applyFileDescription(ctx, baseName, attachmentUrl);
+  applyFieldAliases(ctx, fileAliases, logTag);
 
   const bodyTemplate = failed ? (templates?.bodyFailed ?? templates?.body) : templates?.body;
   let html: string;
@@ -679,24 +710,7 @@ export async function renderTaskEmail(
   // 钳制在两条渲染路径汇合后统一做（自定义模板 / 默认 React 邮件），见上方说明
   html = clampEmailBody(html, logTag);
   text = clampEmailBody(text, logTag);
-  subject = clampEmailSubject(subject, logTag);
-
-  // 附件 URL：显式模板优先；无模板时结果有 fileUrl 即默认附件
-  // （产品语义：有结果文件即按大小门判定贴/链，不依赖任务参数是否配置）
-  const renderedAttachmentUrl = templates?.attachmentUrl
-    ? renderTemplate(templates.attachmentUrl, ctx, logTag)
-    : null;
-  const fallbackFileUrl = typeof ctx.fileUrl === "string" && ctx.fileUrl ? ctx.fileUrl : null;
-  const attachmentUrl = renderedAttachmentUrl || fallbackFileUrl;
-  // 附件展示名：与文件说明保持一致，使用 taskName + 文件后缀（由 buildTemplateContext
-  // 解出 fileDisplayName）；无文件信息时回退到旧逻辑（URL 兜底 / 上游 fileName）。
-  // 渲染时点解出并落库（attachment_filename），中继不重复解名，配置/结果改动不影响旧 run。
-  const attachmentFilename =
-    attachmentUrl != null && attachmentUrl !== ""
-      ? resolveAttachmentName(ctx.fileDisplayName ?? ctx.fileName, attachmentUrl)
-      : null;
-
-  return { html, text, subject, attachmentUrl: attachmentUrl || null, attachmentFilename };
+  return { html, text, subject, attachmentUrl, attachmentFilename: attachmentUrl ? displayName : null };
 }
 
 /** 事务外预渲染结果：CPU 活（React Email render），不在 DB 事务内持有连接。 */
@@ -805,7 +819,8 @@ export async function writePreparedOutbox(
   await lockTask(client, ctx.taskId, ctx.tenantId);
   const executions = await client.$queryRaw<{ id: string }[]>`
     SELECT id FROM task_execution WHERE id=${summary.executionId} AND task_id=${ctx.taskId} FOR UPDATE`;
-  if (!executions.length || summary.taskId !== ctx.taskId) throw new Error("notification execution mismatch");
+  if (!executions.length || summary.taskId !== ctx.taskId)
+    throw new Error("notification execution mismatch");
   if (prepared.email) {
     await client.emailLog.create({
       data: {

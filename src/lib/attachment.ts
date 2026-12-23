@@ -2,7 +2,7 @@
  * 附件文件名解析：邮件里贴/链的展示名统一走这里（worker 中继与 web 渲染同源，禁止双实现）。
  */
 
-/** 文件名清洗：去 query、解转义、只留最后一段、去控制字符与前导点、截断 128。
+/** 文件名清洗：去 query、解转义、只留最后一段、去控制字符与前导点。
  * 拿不到合法名时回退 "attachment"（附件缺名不断联）。 */
 export function sanitizeAttachmentFilename(raw: string): string {
   let name = raw.split("?")[0] ?? "";
@@ -17,9 +17,6 @@ export function sanitizeAttachmentFilename(raw: string): string {
     .replace(/[\0-\x1f\x7f]/g, "")
     .replace(/^[. ]+|[. ]+$/g, "")
     .trim();
-  if (name.length > 128) {
-    name = name.slice(0, 128);
-  }
   return name || "attachment";
 }
 
@@ -53,7 +50,7 @@ export function mergeFilenameExtension(baseRaw: string, extSource: unknown): str
  * 附件名解出：优先用上游显式给的 fileName（业务语义名，如 "季度报表"），缺扩展名时从
  * fileUrl 补齐（→ "季度报表.csv"）； fileName 缺失再从 fileUrl 取最后一段（落地名）。
  * 都拿不到回 null（调用方走 URL 兜底/不落列）。
- * 返回值经过了 sanitizeAttachmentFilename 同款清洗（截断/去控制字符），可直接进邮件标题。
+ * 返回值经过了 sanitizeAttachmentFilename 同款清洗，保留完整文件名。
  */
 export function resolveAttachmentName(fileName: unknown, fileUrl: unknown): string | null {
   const hasName = typeof fileName === "string" && fileName.trim() !== "";
