@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 import { requireAuth } from "@/modules/auth/middleware";
-import { listAll } from "@/modules/execution/repository";
+import { listAll } from "@/modules/attempt/repository";
 import { ok, fail } from "@/lib/api-envelope";
 
 /**

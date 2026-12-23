@@ -15,7 +15,7 @@ export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
 
 export const POST = requireAuth({ scopes: ["tasks:write"] })(
-  async (req: NextRequest, auth, ctx: Ctx): Promise<Response> => {
+  async (_req: NextRequest, auth, ctx: Ctx): Promise<Response> => {
     try {
       const { id } = await ctx.params;
       const row = await redriveWebhook(id, auth.tenantId, auth.tokenId);

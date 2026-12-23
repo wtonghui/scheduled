@@ -34,6 +34,7 @@ export interface TaskInitial {
   runAt: string | null;
   timezone: string;
   retryDelayMs: number | null;
+  callbackTimeoutMs?: number | null;
   overlapPolicy: string;
   endsAt: string | null;
   maxRuns: number | null;
@@ -63,6 +64,7 @@ export interface TaskFormValues {
   timezone?: string;
   /** 重试等待基线（毫秒），不填=默认退避 */
   retryDelayMs?: number;
+  callbackTimeoutMs: number | null;
   /** 重叠策略：skip 跳过 / queue 排队 / run 允许并行（仅重复调度） */
   overlapPolicy?: string;
   /** 截止时刻（ISO，UTC；仅重复调度，可与 maxRuns 共存） */
@@ -183,6 +185,7 @@ export default function TaskForm({
     initial?.runAt ? toLocalInput(initial.runAt, initial.timezone ?? DEFAULT_TIMEZONE) : "",
   );
   const [timezone, setTimezone] = useState(initial?.timezone ?? DEFAULT_TIMEZONE);
+  const [callbackSeconds, setCallbackSeconds] = useState(initial?.callbackTimeoutMs ? String(initial.callbackTimeoutMs / 1000) : "");
   /** 重试等待基线（秒），空=默认退避。 */
   const [retryDelaySec, setRetryDelaySec] = useState(() =>
     initial?.retryDelayMs != null ? String(initial.retryDelayMs / 1000) : "",
@@ -361,6 +364,12 @@ export default function TaskForm({
       }
       runAtIso = dt.toUTC().toISO() ?? undefined;
     }
+    const callbackTimeoutMs = form.taskType === "http" && callbackSeconds.trim()
+      ? Math.round(Number(callbackSeconds) * 1000) : null;
+    if (callbackTimeoutMs !== null && (!Number.isFinite(callbackTimeoutMs) || callbackTimeoutMs < 1000 || callbackTimeoutMs > 604800000)) {
+      setError("异步回调等待须为 1–604800 秒");
+      return;
+    }
     let retryDelayMs: number | undefined;
     if (retryDelaySec.trim()) {
       const sec = Number(retryDelaySec);
@@ -412,6 +421,7 @@ export default function TaskForm({
       runAt: runAtIso,
       timezone: scheduleKind === "interval" ? undefined : timezone,
       retryDelayMs,
+      callbackTimeoutMs,
       overlapPolicy: scheduleKind === "once" ? undefined : overlapPolicy,
       endsAt: endsAtIso,
       maxRuns: maxRunsNum,
@@ -696,6 +706,12 @@ export default function TaskForm({
 
           {form.taskType === "http" && (
             <>
+              <div className="mt-4">
+                <Label htmlFor="callback-seconds">异步回调等待（秒，留空为同步）</Label>
+                <Input id="callback-seconds" type="number" min={1} max={604800} step="0.001" className="mt-1.5"
+                  value={callbackSeconds} onChange={e => setCallbackSeconds(e.target.value)} />
+                <p className="mt-1 text-xs text-text-muted">启用后，下游须返回 jobId 并回传最终结果。超时需人工核验。</p>
+              </div>
               <div className="mt-4">
                 <Label>请求方法</Label>
                 <Select

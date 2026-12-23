@@ -62,6 +62,9 @@ const SKELETON_ROWS = ["sk-1", "sk-2", "sk-3", "sk-4"];
 export default function TasksPage() {
   const { isAuthed } = useAuth();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [selected, select] = useState<string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [results, setResults] = useState<{ id: string; name: string; success: boolean; message: string }[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -84,6 +87,7 @@ export default function TasksPage() {
       const q = params.toString() ? `?${params.toString()}` : "";
       const { data, meta } = await api.get<TaskItem[]>(`/api/v1/tasks${q}`);
       setTasks(data);
+      select([]);
       setTotal(meta?.total ?? data.length);
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.status} ${err.message}` : String(err));
@@ -95,6 +99,23 @@ export default function TasksPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const writable = tasks.filter(t => t.writable && isAuthed);
+  const batch = async (enabled: boolean) => {
+    const targets = writable.filter(t => selected.includes(t.id) && t.enabled !== enabled);
+    if (!targets.length) return;
+    const title = "批量" + (enabled ? "恢复" : "暂停") + " " + targets.length + " 个任务";
+    if (!await confirm({ title, description: "只修改选中且状态不同的任务，不取消已入队的执行。", confirmText: "确认" })) return;
+    setBatchBusy(true);
+    try {
+      const { data } = await api.post<{ id: string; success: boolean; message: string }[]>("/api/v1/tasks/batch", {
+        enabled, tasks: targets.map(({ id, version }) => ({ id, version })),
+      });
+      setResults(data.map((r, i) => ({ ...r, name: targets[i]?.name ?? r.id })));
+      await load();
+    } catch (err) { setError((err as Error).message); }
+    finally { setBatchBusy(false); }
+  };
 
   const toggle = async (task: TaskItem) => {
     try {
@@ -239,6 +260,18 @@ export default function TasksPage() {
         </div>
       )}
 
+      {isAuthed && writable.length > 0 && <div className="mb-3 flex items-center gap-3 text-sm">
+        <Checkbox id="select-page" disabled={batchBusy} checked={writable.every(t => selected.includes(t.id))}
+          onCheckedChange={value => select(value === true ? writable.map(t => t.id) : [])} />
+        <Label htmlFor="select-page">本页可写任务 · 已选 {selected.length}</Label>
+        {[false,true].map(enabled => <Button key={String(enabled)} size="sm" variant="secondary"
+          disabled={batchBusy || !writable.some(t => selected.includes(t.id) && t.enabled !== enabled)}
+          onClick={() => batch(enabled)}>{enabled ? "批量恢复" : "批量暂停"}</Button>)}
+      </div>}
+      {isAuthed && results.length > 0 && <Card className="mb-3 p-3 text-sm" role="status">
+        <button type="button" className="float-right text-text-muted" onClick={() => setResults([])}>关闭结果</button>
+        {results.map(r => <p key={r.id} className={r.success ? "text-ok" : "text-bad"}>{r.name} · {r.message}</p>)}
+      </Card>}
       {loading ? (
         <Card className="divide-y divide-line p-0">
           {SKELETON_ROWS.map((k) => (
@@ -278,6 +311,9 @@ export default function TasksPage() {
               )}
             >
               <div className="min-w-0 truncate">
+                {task.writable && isAuthed && <Checkbox aria-label={"选择 " + task.name} className="mr-2"
+                  disabled={batchBusy} checked={selected.includes(task.id)}
+                  onCheckedChange={value => select(ids => value === true ? [...ids, task.id] : ids.filter(id => id !== task.id))} />}
                 <Link
                   href={`/tasks/${task.id}`}
                   className="font-semibold text-text hover:text-accent"

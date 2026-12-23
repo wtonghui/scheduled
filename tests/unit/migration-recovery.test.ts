@@ -51,20 +51,20 @@ async function fixture(name: string, logs: string, modern = false) {
 it("recovers owner-token REFERENCES failure without replaying the backfill or ADD COLUMN", async () => {
   const { directory, query } = await fixture(ownerName, "REFERENCES command denied to user 'hxagent'@'%' for table 'apitoken'");
   await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
-  expect(query.mock.calls.some(([sql]) => sql.includes("ADD CONSTRAINT `task_owner_token_id_fkey`"))).toBe(true);
+  expect(query.mock.calls.some(([sql]) => sql.includes("ADD CONSTRAINT `task_owner_token_id_fkey`"))).toBe(false);
   expect(query.mock.calls.some(([sql]) => sql.includes("ADD COLUMN") || sql.startsWith("UPDATE `task`"))).toBe(false);
   expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(true);
 });
 
-it("does not resolve an owner migration when the account still lacks REFERENCES", async () => {
+it("resolves owner migration without REFERENCES privileges", async () => {
   const { directory, query } = await fixture(ownerName, "REFERENCES command denied to user hxagent");
   const original = query.getMockImplementation()!;
   query.mockImplementation(async (sql: string) => {
     if (sql.includes("ADD CONSTRAINT")) throw new Error("REFERENCES command denied");
     return original(sql);
   });
-  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/REFERENCES.*privilege/i);
-  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(true);
 });
 
 it("blocks invalid or cross-tenant owners without silently changing task ownership", async () => {
@@ -98,7 +98,7 @@ it("resolves history without DDL if both attachment columns already match", asyn
 
 it("rejects incompatible attachment columns before attempting other schema changes", async () => {
   const { directory, query, columns } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
-  columns[0].character_maximum_length = 32;
+  columns[0]!.character_maximum_length = 32;
   await expect(applyMigrations({ query }, directory)).rejects.toThrow(/attachment_filename.*mismatch/i);
   expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE") || sql.includes("SET rolled_back_at"))).toBe(false);
 });
@@ -125,7 +125,7 @@ it("keeps attachment history unresolved if adding the archive column fails", asy
 
 it("rejects an incompatible owner index without rewriting it", async () => {
   const { directory, query, indexes } = await fixture(ownerName, "REFERENCES command denied to user hxagent");
-  indexes[0].column_name = "tenant_id";
+  indexes[0]!.column_name = "tenant_id";
   await expect(applyMigrations({ query }, directory)).rejects.toThrow(/index.*mismatch/i);
   expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE") || sql.startsWith("CREATE INDEX"))).toBe(false);
 });
@@ -193,7 +193,7 @@ it("does not accept arbitrary misspelled migration names", async () => {
 it("does not retire duplicate records if attachment column definitions conflict", async () => {
   const { directory, query, record, records, columns } = await fixture(attachmentName, "Duplicate column name 'attachment_filename'");
   records.push({ ...record, id: "another-failure" });
-  columns[0].character_maximum_length = 32;
+  columns[0]!.character_maximum_length = 32;
   await expect(applyMigrations({ query }, directory)).rejects.toThrow(/definition mismatch/i);
   expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
 });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { applyMigrations } from "../../scripts/migrate-deploy-validated.mjs";
+import { checkRelations } from "../../scripts/check-relations.mjs";
 
 const paths: string[] = [];
 afterEach(async () => { for (const path of paths.splice(0)) await rm(path, { recursive: true, force: true }); });
@@ -28,6 +29,21 @@ it("blocks failed and unfinished migrations instead of skipping them", async () 
 it("blocks historical SQL drift", async () => {
   const { directory, query } = await fixture([{ migration_name: "001", checksum: "wrong", finished_at: new Date(), logs: null, applied_steps_count: 1 }]);
   await expect(applyMigrations({ query }, directory)).rejects.toThrow(/checksum/i);
+});
+it("accepts historical checksums across LF/CRLF line endings", async () => {
+  const { directory, query } = await fixture([{ migration_name: "001",
+    checksum: createHash("sha256").update("SELECT 42;\r\n").digest("hex"),
+    finished_at: new Date(), logs: null, applied_steps_count: 1 }]);
+  await writeFile(join(directory, "001", "migration.sql"), "SELECT 42;\n");
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(0);
+  expect(query.mock.calls.some(([sql]) => /INSERT INTO|UPDATE/.test(sql))).toBe(false);
+});
+it("records a normalized checksum for new migrations regardless of line endings", async () => {
+  const { directory, query } = await fixture([]);
+  await writeFile(join(directory, "001", "migration.sql"), "SELECT 42;\r\n");
+  await expect(applyMigrations({ query }, directory)).resolves.toBe(1);
+  const insert = query.mock.calls.find(([sql]) => typeof sql === "string" && sql.startsWith("INSERT INTO `_prisma_migrations`"));
+  expect(insert?.[1]?.[1]).toBe(createHash("sha256").update("SELECT 42;\n").digest("hex"));
 });
 it("releases the deployment lock after a SQL failure and leaves the migration unfinished", async () => {
   const { directory, query } = await fixture([]);
@@ -63,7 +79,7 @@ async function legacyInit() {
   await mkdir(join(directory, name));
   await writeFile(join(directory, name, "migration.sql"), sql);
   const columns = Array.from(sql.matchAll(/CREATE TABLE `([^`]+)` \(([\s\S]*?)\) DEFAULT/g))
-    .flatMap(([, table, body]) => Array.from(body.matchAll(/^\s+`([^`]+)` /gm))
+    .flatMap(([, table, body]) => Array.from(body!.matchAll(/^\s+`([^`]+)` /gm))
       .map(([, column]) => ({ table_name: table, column_name: column })));
   const foreignKeys = Array.from(sql.matchAll(/ALTER TABLE `([^`]+)` ADD CONSTRAINT `([^`]+)` FOREIGN KEY \(`([^`]+)`\) REFERENCES `([^`]+)`\(`([^`]+)`\) ON DELETE (RESTRICT|CASCADE) ON UPDATE (CASCADE);/g))
     .map(([statement, table, name, column, parent, parentColumn, onDelete, onUpdate]) => ({
@@ -86,12 +102,12 @@ async function legacyInit() {
   return { directory, query, record, records, columns, existing, foreignKeys };
 }
 
-it("resumes only missing init foreign keys and preserves the original failure for audit", async () => {
+it("verifies init references without adding constraints and preserves the original failure", async () => {
   const { directory, query, foreignKeys } = await legacyInit();
   await expect(applyMigrations({ query }, directory)).resolves.toBe(1); // fixture's new 001 migration
   const statements = query.mock.calls.map(([sql]) => sql);
-  expect(statements).not.toContain(foreignKeys[0].statement);
-  for (const fk of foreignKeys.slice(1)) expect(statements).toContain(fk.statement);
+  expect(statements).not.toContain(foreignKeys[0]!.statement);
+  for (const fk of foreignKeys.slice(1)) expect(statements).not.toContain(fk.statement);
   expect(statements.some((sql) => sql.startsWith("CREATE TABLE `tenant`"))).toBe(false);
   expect(statements.some((sql) => sql.includes("SET rolled_back_at"))).toBe(true);
   expect(statements.some((sql) => sql.includes("SET logs = NULL"))).toBe(false);
@@ -104,14 +120,14 @@ it("does not repair an init whose base columns are missing", async () => {
   expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
 });
 
-it("keeps history unchanged when REFERENCES is still denied", async () => {
+it("rejects database foreign-key mode before changing history", async () => {
   const { directory, query } = await legacyInit();
   const original = query.getMockImplementation()!;
   query.mockImplementation(async (sql: string) => {
     if (sql.startsWith("ALTER TABLE")) throw new Error("REFERENCES command denied to user 'hxagent'@'%' for table 'tenant'");
     return original(sql);
   });
-  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/REFERENCES.*privilege/i);
+  await expect(applyMigrations({ query }, directory, { foreignKeyMode: "database" })).rejects.toThrow(/foreign-key mode/i);
   expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at") || sql.startsWith("INSERT INTO"))).toBe(false);
 });
 
@@ -131,34 +147,32 @@ it("validates all checksums before attempting any repair", async () => {
 
 it("rejects an existing named foreign key pointing to the wrong column", async () => {
   const { directory, query, existing } = await legacyInit();
-  existing[0].referenced_column_name = "wrong_id";
+  existing[0]!.referenced_column_name = "wrong_id";
   await expect(applyMigrations({ query }, directory)).rejects.toThrow(/foreign key.*mismatch/i);
   expect(query.mock.calls.some(([sql]) => sql.startsWith("ALTER TABLE"))).toBe(false);
 });
 
-it("resumes after a partial FK repair without replaying the already added constraints", async () => {
-  const { directory, query, foreignKeys, existing } = await legacyInit();
-  const original = query.getMockImplementation()!;
-  let failed = false;
-  query.mockImplementation(async (sql: string) => {
-    if (sql === foreignKeys[2].statement && !failed) { failed = true; throw new Error("connection lost"); }
-    return original(sql);
+it("removes legacy constraints only after reference checks and supports repeated cutover", async () => {
+  const keys = [{ TABLE_NAME: "task", CONSTRAINT_NAME: "legacy_fk" }];
+  const query = vi.fn(async (sql: string, params?: unknown[]) => {
+    if (sql.includes("TABLE_CONSTRAINTS")) return [keys.slice()];
+    if (sql.includes("DROP FOREIGN KEY")) {
+      expect(params).toEqual(["task", "legacy_fk"]);
+      keys.pop();
+    }
+    return [[]];
   });
-  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/connection lost/);
-  expect(existing).toHaveLength(2);
-  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
-  query.mockClear();
-  await expect(applyMigrations({ query }, directory)).resolves.toBe(1);
-  expect(query.mock.calls.some(([sql]) => sql === foreignKeys[1].statement)).toBe(false);
+  await expect(checkRelations({ query })).rejects.toThrow(/foreign keys remain/);
+  await checkRelations({ query }, true);
+  await checkRelations({ query }, true);
+  expect(query.mock.calls.filter(([sql]) => sql.includes("DROP FOREIGN KEY"))).toHaveLength(1);
 });
 
-it("does not mark the migration successful when FK verification fails", async () => {
-  const { directory, query } = await legacyInit();
-  const original = query.getMockImplementation()!;
-  query.mockImplementation(async (sql: string) => sql.startsWith("ALTER TABLE")
-    ? [{ affectedRows: 1 }] : original(sql));
-  await expect(applyMigrations({ query }, directory)).rejects.toThrow(/verification failed/i);
-  expect(query.mock.calls.some(([sql]) => sql.includes("SET rolled_back_at"))).toBe(false);
+it("refuses cutover when ownership validation fails", async () => {
+  const query = vi.fn(async (sql: string) => sql.includes("TABLE_CONSTRAINTS")
+    ? [[{ table_name: "task", constraint_name: "legacy_fk" }]] : [[{ invalid: 1 }]]);
+  await expect(checkRelations({ query }, true)).rejects.toThrow(/invalid references/);
+  expect(query.mock.calls.some(([sql]) => sql.includes("DROP FOREIGN KEY"))).toBe(false);
 });
 
 it("rolls back history resolution if the replacement success record cannot be inserted", async () => {
@@ -180,8 +194,8 @@ it("accepts uppercase metadata field names from database drivers", async () => {
   const original = query.getMockImplementation()!;
   query.mockImplementation(async (sql: string) => {
     const result = await original(sql);
-    if (sql.includes("information_schema.")) {
-      return [result[0].map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key.toUpperCase(), value])))];
+    if (sql.includes("information_schema.") && Array.isArray(result[0])) {
+      return [result[0].map((row) => Object.fromEntries(Object.entries(row as object).map(([key, value]) => [key.toUpperCase(), value])))];
     }
     return result;
   });

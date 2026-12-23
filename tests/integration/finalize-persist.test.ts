@@ -1,8 +1,8 @@
 import http from "node:http";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "../../src/lib/db";
-import { registerDefaultExecutors } from "../../src/modules/execution/register";
-import { FinalizePersistError, runTaskWithScheduledAt } from "../../src/modules/execution/service";
+import { registerDefaultExecutors } from "../../src/executors/register";
+import { FinalizePersistError, runTaskWithScheduledAt } from "../../src/modules/attempt/service";
 import * as taskService from "../../src/modules/task/service";
 import { cleanupTenant, createTestTenant, createTestToken } from "./helpers";
 

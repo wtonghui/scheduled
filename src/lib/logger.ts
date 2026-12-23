@@ -30,8 +30,3 @@ export const logger = pino({
       ? { target: "pino-pretty", options: { colorize: true } }
       : undefined,
 });
-
-/** 创建带任务上下文的 child logger */
-export function taskLogger(taskId: string, extra?: Record<string, unknown>) {
-  return logger.child({ task_id: taskId, ...extra });
-}

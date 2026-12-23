@@ -4,15 +4,16 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createConnection } from "mysql2/promise";
 import { acquireMigrationLock } from "./migration-lock.mjs";
-import { migrationCollation } from "./migration-collation.mjs";
+import { migrationCollation, prepareMigrationSession } from "./migration-collation.mjs";
 import { applyMigrations as applyValidatedMigrations, migrationSql, ensureAttachmentColumns } from "./migrate-deploy-validated.mjs";
 
 const migrationsDirectory = join(dirname(fileURLToPath(import.meta.url)), "..", "prisma", "migrations");
 const attachmentMigration = "20261019100000_add_email_attachment_filename";
+const firstQueueReleaseMigration = "20261123000000_add_field_alias";
 
-export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "original", foreignKeyMode = "database" } = {}) {
+export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "original", foreignKeyMode = "application", startupUpgrade = false } = {}) {
   if (!["original", "strict", "legacy"].includes(historyMode)) throw new Error(`invalid migration history mode: ${historyMode}; expected original, strict or legacy`);
-  if (!["database", "application"].includes(foreignKeyMode)) throw new Error(`invalid foreign-key mode: ${foreignKeyMode}; expected database or application`);
+  if (foreignKeyMode !== "application") throw new Error("invalid foreign-key mode; only application is supported");
   if (historyMode !== "original") return applyValidatedMigrations(conn, directory, { historyMode, foreignKeyMode });
 
   const lock = await acquireMigrationLock(conn);
@@ -25,12 +26,21 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       started_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       applied_steps_count INTEGER UNSIGNED NOT NULL DEFAULT 0
     ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE ${collation}`);
+    const entries = await readdir(directory, { withFileTypes: true });
+    const names = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".")).map((entry) => entry.name).sort();
+    const releaseNames = names.filter((name) => name >= firstQueueReleaseMigration);
+    if (startupUpgrade && releaseNames.length) {
+      const [unfinished] = await conn.query(`SELECT migration_name FROM \`_prisma_migrations\`
+        WHERE migration_name IN (?) AND finished_at IS NULL AND rolled_back_at IS NULL
+        ORDER BY migration_name LIMIT 1`, [releaseNames]);
+      if (unfinished.length) {
+        throw new Error(`unfinished migration blocks startup: ${unfinished[0].migration_name ?? unfinished[0].MIGRATION_NAME}`);
+      }
+    }
     // Original deployment policy: presence of an active record is enough to skip.
     // Deliberately do not validate status, checksum, duplicates or old file names.
     const [rows] = await conn.query("SELECT migration_name FROM `_prisma_migrations` WHERE rolled_back_at IS NULL");
     const recorded = new Set(rows.map((row) => row.migration_name ?? row.MIGRATION_NAME));
-    const entries = await readdir(directory, { withFileTypes: true });
-    const names = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".")).map((entry) => entry.name).sort();
     let applied = 0;
     for (const name of names) {
       if (recorded.has(name)) continue;
@@ -43,7 +53,7 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       }
       const executableSql = migrationSql(sql, foreignKeyMode, collation);
       const id = randomUUID();
-      const checksum = createHash("sha256").update(sql).digest("hex");
+      const checksum = createHash("sha256").update(sql.replace(/\r\n?/g, "\n")).digest("hex");
       console.log(`[migrate] applying ${name} ...`);
       await conn.query("INSERT INTO `_prisma_migrations` (id, checksum, migration_name, applied_steps_count) VALUES (?, ?, ?, 0)", [id, checksum, name]);
       try {
@@ -70,9 +80,11 @@ async function main() {
     timezone: url.searchParams.get("timezone") ?? "Z", multipleStatements: true, connectTimeout: 30000,
   });
   try {
+    await prepareMigrationSession(conn);
     const policy = {
       historyMode: process.env.MIGRATION_HISTORY_MODE ?? "original",
-      foreignKeyMode: process.env.MIGRATION_FOREIGN_KEY_MODE ?? "database",
+      foreignKeyMode: process.env.MIGRATION_FOREIGN_KEY_MODE ?? "application",
+      startupUpgrade: process.env.RUN_UPGRADE_ON_STARTUP === "true",
     };
     console.log(`[migrate] history_mode=${policy.historyMode}, foreign_key_mode=${policy.foreignKeyMode}`);
     const count = await applyMigrations(conn, migrationsDirectory, policy);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { businessFailureMessage } from "../../src/modules/execution/service";
+import { businessFailureMessage } from "../../src/modules/attempt/service";
 
 function resultOf(data: unknown) {
   return { status: 200, redirects: 0, attempt: 1, data };

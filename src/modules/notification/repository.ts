@@ -173,11 +173,9 @@ const REDRIVE_WEBHOOK_SELECT = {
  */
 export async function redriveEmail(idRaw: string, tenantId: string, tokenId: string) {
   const id = parseOutboxId(idRaw);
-  const updated = await prisma.emailLog.updateMany({
-    where: { id, tenantId, status: "dead" },
-    data: { status: "pending", attempts: 0, nextRetryAt: null },
-  });
-  if (updated.count === 0) {
+  const updated = await prisma.$executeRaw`UPDATE email_log SET status='pending', attempts=0,
+    next_retry_at=NULL, updated_at=NOW(3) WHERE id=${id} AND tenant_id=${tenantId} AND status='dead'`;
+  if (!updated) {
     const existing = await prisma.emailLog.findFirst({
       where: { id, tenantId },
       select: { status: true },
@@ -194,11 +192,9 @@ export async function redriveEmail(idRaw: string, tenantId: string, tokenId: str
 /** 同 redriveEmail，对象为 webhook_delivery。 */
 export async function redriveWebhook(idRaw: string, tenantId: string, tokenId: string) {
   const id = parseOutboxId(idRaw);
-  const updated = await prisma.webhookDelivery.updateMany({
-    where: { id, tenantId, status: "dead" },
-    data: { status: "pending", attempts: 0, nextRetryAt: null },
-  });
-  if (updated.count === 0) {
+  const updated = await prisma.$executeRaw`UPDATE webhook_delivery SET status='pending', attempts=0,
+    next_retry_at=NULL, updated_at=NOW(3) WHERE id=${id} AND tenant_id=${tenantId} AND status='dead'`;
+  if (!updated) {
     const existing = await prisma.webhookDelivery.findFirst({
       where: { id, tenantId },
       select: { status: true },

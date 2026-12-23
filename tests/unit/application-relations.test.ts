@@ -10,8 +10,8 @@ const mocks = vi.hoisted(() => {
 });
 vi.mock("../../src/lib/db", () => ({ prisma: mocks.prisma }));
 import { remove } from "../../src/modules/task/service";
-import { registerExecutor } from "../../src/modules/execution/registry";
-import { runTaskWithScheduledAt } from "../../src/modules/execution/service";
+import { registerExecutor } from "../../src/executors/registry";
+import { runTaskWithScheduledAt } from "../../src/modules/attempt/service";
 
 beforeEach(() => {
   vi.resetAllMocks();

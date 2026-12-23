@@ -41,15 +41,21 @@ try {
   if (current.consumedRuns !== 1 || current.enabled) throw new Error("quota or one-shot stop state incorrect");
   const metrics = await (await fetch("http://127.0.0.1:9464/metrics")).text();
   if (!/scheduled_task_runs_total\{status="succeeded"\} [1-9]/.test(metrics)) throw new Error("worker metrics missing real execution");
-  const pending = await db.taskExecution.create({ data: {
+  const createSmokeExecution = (data) => db.$transaction(async (tx) => {
+    const tasks = await tx.$queryRaw`SELECT id FROM task
+      WHERE id=${taskId} AND owner_token_id=${minted.id} FOR UPDATE`;
+    if (!tasks.length) throw new Error("smoke task missing or owned by another token");
+    return tx.taskExecution.create({ data });
+  });
+  await createSmokeExecution({
     taskId, idempotencyKey: `${taskId}:smoke-pending`, scheduledAt: new Date(), attempt: 1, trigger: "manual", status: "pending",
     claimToken: "smoke-reservation", claimExpiresAt: new Date(Date.now() + 60000),
-  } });
+  });
   const cancelled = await api(`/tasks/${taskId}/cancel-pending`, "POST");
   if (cancelled.cancelled !== 1) throw new Error("pending cancel route failed");
-  const unknown = await db.taskExecution.create({ data: {
+  const unknown = await createSmokeExecution({
     taskId, idempotencyKey: `${taskId}:smoke-unknown`, scheduledAt: new Date(), attempt: 1, trigger: "manual", status: "interrupted",
-  } });
+  });
   const resolved = await api(`/executions/${unknown.id}/resolve`, "POST", { status: "succeeded", note: "临时容器验收：已核验下游" });
   if (resolved.status !== "succeeded") throw new Error("resolution route failed");
   console.log(JSON.stringify({ node: process.version, ready: true, oneShot: "succeeded-once", quota: 1, workerMetrics: true, cancelled: cancelled.cancelled, resolution: resolved.status }));
@@ -57,7 +63,12 @@ try {
   const response = await fetch(`${base}/api/v1/tasks/${taskId}`, { method: "DELETE", headers: { "x-api-token": token } });
   if (response.status !== 204) throw new Error("smoke cleanup failed");
   taskId = undefined;
-  await db.apiToken.delete({ where: { id: minted.id } });
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM api_token WHERE id=${minted.id} FOR UPDATE`;
+    if (await tx.task.count({ where: { ownerTokenId: minted.id } })) throw new Error("smoke token still in use");
+    await tx.fieldAlias.deleteMany({ where: { tokenId: minted.id } });
+    await tx.apiToken.delete({ where: { id: minted.id } });
+  });
 } finally {
   await db.$disconnect();
 }

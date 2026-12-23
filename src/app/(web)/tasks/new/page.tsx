@@ -59,6 +59,7 @@ export default function NewTaskPage() {
         ? { emailAttachmentUrlTemplate: values.emailAttachmentUrlTemplate }
         : {}),
       taskType: values.taskType,
+      callbackTimeoutMs: values.callbackTimeoutMs,
       payload:
         values.taskType === "http"
           ? {

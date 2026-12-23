@@ -42,36 +42,38 @@ async function moveBatch(opts: {
   extraGuard?: string;
 }): Promise<number> {
   const guard = opts.extraGuard ? ` AND ${opts.extraGuard}` : "";
-  const ids = (await prisma.$queryRawUnsafe(
-    `SELECT id FROM ${opts.live} WHERE ${opts.statusPredicate} AND ${opts.createdAtCol} < ?${guard} ORDER BY id LIMIT ${ARCHIVE_BATCH}`,
-    opts.cutoff,
-  )) as Array<{ id: bigint | string }>;
-  if (ids.length === 0) {
-    return 0;
-  }
-  const values = ids.map((r) => r.id);
-  const ph = placeholders(values.length);
-  await prisma.$executeRawUnsafe(
-    `INSERT IGNORE INTO ${opts.archive} (${opts.insertCols}) SELECT ${opts.selectCols} FROM ${opts.fromJoin} WHERE ${opts.live}.id IN (${ph})`,
-    ...values,
-  );
-  // 搬运一致性断言：归档缺行就不删（并发重叠/写入失败时停下，下轮继续）
-  const verified = (await prisma.$queryRawUnsafe(
-    `SELECT COUNT(*) AS n FROM ${opts.archive} WHERE id IN (${ph})`,
-    ...values,
-  )) as Array<{ n: bigint | number }>;
-  if (Number(verified[0]?.n ?? 0) !== values.length) {
-    logger.error(
-      { table: opts.live, want: values.length },
-      "archive verify failed, keeping live rows",
+  return prisma.$transaction(async (tx) => {
+    const ids = (await tx.$queryRawUnsafe(
+      `SELECT id FROM ${opts.live} WHERE ${opts.statusPredicate} AND ${opts.createdAtCol} < ?${guard} ORDER BY id LIMIT ${ARCHIVE_BATCH} FOR UPDATE`,
+      opts.cutoff,
+    )) as Array<{ id: bigint | string }>;
+    if (ids.length === 0) {
+      return 0;
+    }
+    const values = ids.map((r) => r.id);
+    const ph = placeholders(values.length);
+    await tx.$executeRawUnsafe(
+      `INSERT IGNORE INTO ${opts.archive} (${opts.insertCols}) SELECT ${opts.selectCols} FROM ${opts.fromJoin} WHERE ${opts.live}.id IN (${ph})`,
+      ...values,
     );
-    return -1;
-  }
-  const deleted = (await prisma.$executeRawUnsafe(
-    `DELETE FROM ${opts.live} WHERE id IN (${ph})`,
-    ...values,
-  )) as unknown as number;
-  return Number(deleted);
+    // 搬运一致性断言：归档缺行就不删（并发重叠/写入失败时停下，下轮继续）
+    const verified = (await tx.$queryRawUnsafe(
+      `SELECT COUNT(*) AS n FROM ${opts.archive} WHERE id IN (${ph})`,
+      ...values,
+    )) as Array<{ n: bigint | number }>;
+    if (Number(verified[0]?.n ?? 0) !== values.length) {
+      logger.error(
+        { table: opts.live, want: values.length },
+        "archive verify failed, keeping live rows",
+      );
+      throw new Error("archive verification failed");
+    }
+    const deleted = (await tx.$executeRawUnsafe(
+      `DELETE FROM ${opts.live} WHERE id IN (${ph})`,
+      ...values,
+    )) as unknown as number;
+    return Number(deleted);
+  }, { isolationLevel: "ReadCommitted", timeout: 30000 });
 }
 
 const EMAIL_COLS = [
@@ -100,6 +102,7 @@ const EMAIL_COLS = [
 
 const EXECUTION_COLS = [
   "id",
+  "run_id",
   "task_id",
   "idempotency_key",
   "scheduled_at",
@@ -107,6 +110,11 @@ const EXECUTION_COLS = [
   "finished_at",
   "hard_deadline_at",
   "claim_token",
+  "claim_worker",
+  "execution_snapshot",
+  "task_version",
+  "callback_job_id",
+  "logical_run_id",
   "claim_expires_at",
   "next_attempt_at",
   "status",
@@ -224,10 +232,16 @@ export async function purgeArchivedRows(now = new Date()): Promise<ArchiveSummar
   const cutoff = new Date(now.getTime() - days * 86400000);
   const summaries: ArchiveSummary[] = [];
   const started = Date.now();
-  for (const table of ["email_log_archive", "webhook_delivery_archive", "task_execution_archive"]) {
+  for (const table of ["email_log_archive", "webhook_delivery_archive", "task_execution_archive", "task_run"]) {
     let moved = 0;
     while (Date.now() - started < ARCHIVE_TIME_BUDGET_MS) {
-      const deleted = await prisma.$executeRawUnsafe(`DELETE FROM ${table} WHERE created_at < ? LIMIT ${ARCHIVE_BATCH}`, cutoff);
+      const guard = table === "task_execution_archive"
+        ? " AND NOT EXISTS (SELECT 1 FROM email_log_archive m WHERE m.run_id=task_execution_archive.id) AND NOT EXISTS (SELECT 1 FROM webhook_delivery_archive w WHERE w.run_id=task_execution_archive.id)"
+        : table === "task_run"
+          ? " AND NOT EXISTS (SELECT 1 FROM task_execution e WHERE e.run_id=task_run.id) AND NOT EXISTS (SELECT 1 FROM task_execution_archive a WHERE a.run_id=task_run.id)"
+          : "";
+      const age = table === "task_run" ? "finished_at" : "created_at";
+      const deleted = await prisma.$executeRawUnsafe(`DELETE FROM ${table} WHERE ${age} < ?${guard} LIMIT ${ARCHIVE_BATCH}`, cutoff);
       moved += deleted;
       if (deleted < ARCHIVE_BATCH) break;
     }

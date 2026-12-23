@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { perTenantShare, pickStart, rotatedOrder } from "../../src/lib/fairness";
-import { MemoryBreakerStore } from "../../worker/webhook-relay";
+import { MemoryBreakerStore } from "../../notifier/webhook";
 
 afterEach(() => {
   vi.restoreAllMocks();

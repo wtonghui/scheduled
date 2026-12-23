@@ -16,7 +16,7 @@ export const POST = requireAuth({ scopes: ["tasks:write"] })(
   async (_req: NextRequest, auth, ctx: Ctx): Promise<Response> => {
     try {
       const { id } = await ctx.params;
-      const execution = await taskService.runTaskNow(auth.tenantId, id);
+      const execution = await taskService.runTaskNow(auth.tenantId, id, undefined, auth.tokenId);
       return ok({ executionId: execution.id, status: execution.status }, undefined, 202);
     } catch (error) {
       return fail(error);

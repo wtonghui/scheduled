@@ -1,11 +1,16 @@
 import { resolveAttachmentName } from "@/lib/attachment";
 import { config } from "@/lib/config";
-import { toBeijingIso } from "@/lib/datetime";
-import { prisma } from "@/lib/db";
+import { toBeijingDateTime, toBeijingIso } from "@/lib/datetime";
 import { logger } from "@/lib/logger";
-import { renderTemplate } from "@/lib/template";
+import { lockTask } from "@/lib/relations";
+import { renderTemplate, resolvePath } from "@/lib/template";
 import { TaskCompleteEmail } from "@/mail/emails/TaskCompleteEmail";
-import { buildWebhookPayload, executionEventId, withWebhookTaskState } from "@/modules/webhook/service";
+import type { FieldAliasEntry } from "@/modules/field-alias/dto";
+import {
+  buildWebhookPayload,
+  executionEventId,
+  withWebhookTaskState,
+} from "@/modules/webhook/service";
 import type { Prisma } from "@prisma/client";
 import { render } from "@react-email/render";
 
@@ -43,6 +48,8 @@ export interface NotifyContext {
   emailBodyTemplateFailed?: string | null;
   /** 附件 URL 模板；null=无附件 */
   emailAttachmentUrlTemplate?: string | null;
+  /** 平台字段别名（token 维度，领取时冻结）；null=该 token 未配置 */
+  fieldAliases?: FieldAliasEntry[] | null;
 }
 
 export interface RunSummary {
@@ -77,6 +84,8 @@ export interface NotifyConfigSnapshot {
   emailSubjectTemplateFailed: string | null;
   emailBodyTemplateFailed: string | null;
   emailAttachmentUrlTemplate: string | null;
+  /** 平台字段别名（token 维度，领取时冻结）；null=未配置。渲染用：模板占位符 {label} → field 值（可翻译）。 */
+  fieldAliases: FieldAliasEntry[] | null;
 }
 
 interface NotifyConfigSource {
@@ -91,6 +100,7 @@ interface NotifyConfigSource {
   emailSubjectTemplateFailed?: string | null;
   emailBodyTemplateFailed?: string | null;
   emailAttachmentUrlTemplate?: string | null;
+  fieldAliases?: FieldAliasEntry[] | null;
 }
 
 /** 从任意"带通知配置的来源"（终态上下文 / 领取时的任务行）组装配置快照。 */
@@ -107,6 +117,7 @@ export function buildNotifyConfigSnapshot(src: NotifyConfigSource): NotifyConfig
     emailSubjectTemplateFailed: src.emailSubjectTemplateFailed ?? null,
     emailBodyTemplateFailed: src.emailBodyTemplateFailed ?? null,
     emailAttachmentUrlTemplate: src.emailAttachmentUrlTemplate ?? null,
+    fieldAliases: src.fieldAliases ?? null,
   };
 }
 
@@ -218,6 +229,48 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
+/** 从文件名/URL 路径取最后一个后缀（含点号，如 report.xlsx → .xlsx）。 */
+function extractFileExtension(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return "";
+  }
+  const lastSlash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const baseName = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+  const dot = baseName.lastIndexOf(".");
+  if (dot <= 0 || dot === baseName.length - 1) {
+    return "";
+  }
+  return baseName.slice(dot);
+}
+
+/** fileType 通常是 "xlsx" 或 ".xlsx"，统一成带点后缀；无法识别的值直接忽略。 */
+function extensionFromFileType(value: string | null): string {
+  if (!value) {
+    return "";
+  }
+  const trimmed = value.trim();
+  if (/^\.[A-Za-z0-9]{1,16}$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^[A-Za-z0-9]{1,16}$/.test(trimmed)) {
+    return `.${trimmed}`;
+  }
+  return "";
+}
+
+/** URL 路径兜底取后缀（解析失败退化为普通字符串取值）。 */
+function extensionFromUrl(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    return "";
+  }
+  try {
+    return extractFileExtension(new URL(value).pathname);
+  } catch {
+    return extractFileExtension(value);
+  }
+}
+
 /** 字节数 → 人类可读（1887436 → 1.80 MB），解析失败回空串。 */
 function formatFileSize(value: unknown): string {
   const n = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
@@ -289,14 +342,61 @@ function buildPreviewTableHtml(
 }
 
 /**
+ * 平台字段别名应用（显式配置覆盖默认）：
+ * - field 按点号路径对平铺后的上下文取值（label 禁点号，故键名无歧义）；
+ * - 取到 undefined（上游没返回该字段）→ 不写键：占位符 {label} 走既有"保留原文+warn"语义；
+ * - valueMap 存在且原始值字符串化命中 → 写翻译文本；未命中 → 写原值 + warn
+ *   （上游新增枚举值未配时邮件露出原始码，可发现可排查）；null 值不翻译（占位符空串）；
+ * - 原字段键不动：模板写 {frequency} 看 1、写 {频率} 看翻译——后者即排查手段。
+ */
+function applyFieldAliases(
+  ctx: Record<string, unknown>,
+  aliases: FieldAliasEntry[] | null,
+  logTag: { taskId?: string; runId?: string },
+): void {
+  for (const alias of aliases ?? []) {
+    const raw = resolvePath(alias.field, ctx);
+    if (raw === undefined) {
+      continue;
+    }
+    let value: unknown = raw;
+    if (raw != null && alias.valueMap) {
+      const key = String(raw);
+      if (Object.prototype.hasOwnProperty.call(alias.valueMap, key)) {
+        value = alias.valueMap[key];
+      } else {
+        logger.warn(
+          { ...logTag, label: alias.label, field: alias.field, raw: key },
+          "field alias value not in valueMap, showing raw value",
+        );
+      }
+    }
+    ctx[alias.label] = value;
+  }
+}
+
+/** buildTemplateContext 的渲染期补充输入（系统侧字段，非上游结果）。 */
+interface TemplateRenderExtra {
+  /** 平台字段别名（token 维度，领取时冻结）；null/缺省=无别名。 */
+  fieldAliases?: FieldAliasEntry[] | null;
+  /** 下次触发快照（终态写入前任务行；null=一次性跑完/已停 → 占位符空串）。 */
+  nextRunAt?: Date | null;
+}
+
+/**
  * 从执行器返回值中提取模板上下文。
  * HTTP 执行器返回 { status, redirects, attempt, data }，其中 data 是响应体 {code, msg, data}。
- * 上下文 = 内层 data 字段平铺（{rowCount}、{fileUrl}，老模板不受影响）
- * + 系统/派生字段（{statusText}、{failureReason}、{previewTableHtml}、{fileDesc}…）
- * + 中文别名（{任务名称}、{执行状态}、{失败原因}…）。
+ * 上下文 = 内层 data 字段平铺（{rowCount}、{fileUrl}）
+ * + 引擎派生键（{taskName}、{statusText}、{failureReason}、{previewTableHtml}、{fileDesc}、
+ *   {previewRowsMail}、{nextRunAt}…公开契约，计算/兜底/封顶在引擎内完成）
+ * + 平台别名（extra.fieldAliases）：中文占位符的唯一来源——平台把 label 映射到
+ *   派生键或 data 字段（可带 valueMap 枚举翻译），业务话术不进代码。
  * 失败路径执行器结果缺席时，用 summary.taskName/errorMessage 兜底，保证失败模板永远有字。
  */
-function buildTemplateContext(summary: RunSummary): Record<string, unknown> {
+function buildTemplateContext(
+  summary: RunSummary,
+  extra?: TemplateRenderExtra,
+): Record<string, unknown> {
   const envelope = (summary.result as { data?: unknown } | null | undefined)?.data;
   const inner =
     envelope && typeof envelope === "object" && !Array.isArray(envelope)
@@ -309,16 +409,14 @@ function buildTemplateContext(summary: RunSummary): Record<string, unknown> {
   const ok = summary.status === "succeeded";
   const statusText = ok ? "成功" : "失败";
 
-  // 失败原因：外层 msg 优先（业务失败），其次内层 failureReason，最后执行错误
+  // 失败原因：失败时信封层 msg 优先（契约：业务失败原因在 {code,msg,data} 的 msg），
+  // 其次执行错误，最后空串。不猜上游 data 字段——自定义来源走平台别名。
   const envelopeMsg =
     envelope && typeof envelope === "object" && !Array.isArray(envelope)
       ? (envelope as Record<string, unknown>).msg
       : undefined;
   const failureReason =
     (!ok && typeof envelopeMsg === "string" && envelopeMsg.trim() ? envelopeMsg : null) ??
-    (typeof data.failureReason === "string" && data.failureReason.trim()
-      ? data.failureReason
-      : null) ??
     summary.errorMessage ??
     "";
 
@@ -337,19 +435,59 @@ function buildTemplateContext(summary: RunSummary): Record<string, unknown> {
       ? `预览共 ${previewTotal} 行，结果共 ${rowTotal} 行，本邮件展示前 ${previewRowsMail} 行，完整结果请下载文件或前往站内查看`
       : null;
 
-  // 文件说明：文件名 + 人类可读大小 + 格式，缺啥略啥
-  const fileSizeText = formatFileSize(data.fileSize);
-  const fileDescParts = [
-    typeof data.fileName === "string" && data.fileName ? data.fileName : null,
-    typeof data.fileType === "string" && data.fileType ? data.fileType : null,
-    fileSizeText || null,
-  ].filter((p): p is string => p != null);
-  const fileDesc = fileDescParts.length > 0 ? fileDescParts.join(" / ") : null;
-
   const taskName =
     typeof data.taskName === "string" && data.taskName ? data.taskName : summary.taskName;
 
-  return {
+  // 文件说明：展示文件名 = taskName + 文件后缀（后缀优先取上游 fileName，
+  // 其次 fileType，最后从 fileUrl 路径兜底），再拼接文件格式与人类可读大小，缺啥略啥。
+  const upstreamFileName =
+    typeof data.fileName === "string" && data.fileName.trim() ? data.fileName.trim() : null;
+  const upstreamFileType =
+    typeof data.fileType === "string" && data.fileType.trim() ? data.fileType.trim() : null;
+  const fileSizeText = formatFileSize(data.fileSize);
+  const hasFileInfo = Boolean(
+    upstreamFileName ||
+      upstreamFileType ||
+      fileSizeText ||
+      (typeof data.fileUrl === "string" && data.fileUrl.trim()),
+  );
+  const fileExtension =
+    (upstreamFileName ? extractFileExtension(upstreamFileName) : "") ||
+    extensionFromFileType(upstreamFileType) ||
+    extensionFromUrl(data.fileUrl);
+  const displayFileName = hasFileInfo
+    ? `${taskName}${
+        fileExtension && !taskName.toLowerCase().endsWith(fileExtension.toLowerCase())
+          ? fileExtension
+          : ""
+      }`
+    : null;
+  const fileDescParts = [displayFileName, upstreamFileType, fileSizeText || null].filter(
+    (p): p is string => p != null,
+  );
+  const fileDesc = fileDescParts.length > 0 ? fileDescParts.join(" / ") : null;
+
+  // 上下文＝引擎派生键（英文，公开契约，见 docs 7.2）+ 上游 data 平铺。
+  // 不内置任何中文占位符——业务话术由平台（token）经 field_alias 配置
+  // （label ↔ 本表键名或 data 字段），引擎只负责取值/计算/翻译。
+  //   [
+  //   { "label": "任务名称",   "field": "taskName" },
+  //   { "label": "执行状态",   "field": "statusText" },
+  //   { "label": "执行时间",   "field": "executionAt" },
+  //   { "label": "结果总数量", "field": "rowCount" },
+  //   { "label": "文件格式",   "field": "fileType" },
+  //   { "label": "预览行数",   "field": "previewRowsMail" },
+  //   { "label": "预览结果表格", "field": "previewTableHtml" },
+  //   { "label": "文件说明",   "field": "fileDesc" },
+  //   { "label": "文件链接",   "field": "fileUrl" },
+  //   { "label": "站内链接",   "field": "viewUrl" },
+  //   { "label": "失败原因",   "field": "failureReason" },
+  //   { "label": "下次执行时间", "field": "nextRunAt" },
+  //   { "label": "执行频率",   "field": "frequencyType", "valueMap": { "1": "一次", "2": "每天", "3": "每
+  // 周", "4": "每月" } },
+  //   { "label": "文件保存期限", "field": "retentionDays" }
+  // ]
+  const ctx: Record<string, unknown> = {
     ...data,
     taskName,
     statusText,
@@ -364,20 +502,22 @@ function buildTemplateContext(summary: RunSummary): Record<string, unknown> {
     previewRowsMail,
     previewNote,
     fileSizeText: fileSizeText || null,
+    fileDisplayName: displayFileName,
     fileDesc,
-    // 中文别名（信纸用中文占位同样可替换）
-    任务名称: taskName,
-    执行状态: statusText,
-    执行时间: data.executionAt ?? null,
-    失败原因: failureReason,
-    结果总数量: data.rowCount ?? null,
-    文件格式: data.fileType ?? null,
-    预览行数: previewRowsMail,
-    预览结果表格: previewTableHtml,
-    文件说明: fileDesc,
-    文件链接: data.fileUrl ?? null,
-    站内链接: data.viewUrl ?? null,
   };
+  // 系统侧下次执行时间（"YYYY-MM-DD HH:mm:ss" 北京时间，人读格式）：显式 null（一次性
+  // 跑完/已停）→ 占位符空串；调用方未提供（undefined）→ 不写键，占位符保留原文
+  // （与别名"字段缺席"同语义，可发现）。机器解析场景请用 webhook payload 里的
+  // nextRunAt（toBeijingIso，带偏移无歧义）。
+  if (extra?.nextRunAt !== undefined) {
+    ctx.nextRunAt = extra.nextRunAt ? toBeijingDateTime(extra.nextRunAt) : null;
+  }
+  // 平台别名（token 维度）：中文占位符的唯一来源
+  applyFieldAliases(ctx, extra?.fieldAliases ?? null, {
+    taskId: summary.taskId,
+    runId: summary.executionId,
+  });
+  return ctx;
 }
 
 /** 简易 HTML → 纯文本：剥标签、压缩空白。给纯文本邮件客户端兜底用。 */
@@ -440,16 +580,17 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const LINK_BUTTON_STYLE =
-  "display:inline-block;background-color:#2563eb;color:#ffffff;" +
-  "text-decoration:none;padding:8px 20px;border-radius:6px;font-size:14px;";
+/** 普通超链接内联样式（蓝色下划线）：邮件客户端全兼容（Outlook 桌面版对实心按钮渲染不稳）。 */
+const LINK_ANCHOR_STYLE = "color:#2563eb;text-decoration:underline;";
 
 /**
- * 裸 URL 链接化：把正文里以纯文本出现的 URL 换成按钮（已在 href="..." 或 <a>…</a> 内的跳过，
- * 用户手写的链接不动）。label 为按钮文案，URL 只进 href（转义后），正文更干净。
+ * 裸 URL 链接化：把正文里以纯文本出现的 URL 换成普通超链接（文字保持 URL 原文，
+ * 仅可点击；已在 href="..." 或 <a>…</a> 内的跳过，用户手写的链接不动）。
+ * 不改链接文字：linkify 的本义是"让裸文本可点击"，替换文案会与模板作者自写的
+ * 引导词（"下载链接："）语义重复；想用短文案请在模板里手写 <a href>。
  */
-function linkifyPlainUrl(html: string, url: string, label: string): string {
-  const anchor = `<a href="${escapeHtmlAttr(url)}" style="${LINK_BUTTON_STYLE}">${label}</a>`;
+function linkifyPlainUrl(html: string, url: string): string {
+  const anchor = `<a href="${escapeHtmlAttr(url)}" style="${LINK_ANCHOR_STYLE}">${escapeHtml(url)}</a>`;
   const pattern = new RegExp(escapeRegExp(url), "g");
   return html.replace(pattern, (match, offset: number, full: string) => {
     const before = full.slice(0, offset as number);
@@ -463,7 +604,7 @@ function linkifyPlainUrl(html: string, url: string, label: string): string {
 
 /**
  * 自定义模板后处理（只进 HTML 版，纯文本版保留裸 URL 与原始换行）：
- * 1. `{文件链接}` → 「下载附件」按钮；`{站内链接}` → 「查看详情」按钮；
+ * 1. 正文里纯文本形式的 `{文件链接}` / `{站内链接}` URL → 可点击超链接（文字不变）；
  * 2. 模板里的换行保留为 `<br>`（HTML 邮件原本会吞掉换行，导致多字段挤成一段）。
  */
 function beautifyCustomEmailHtml(html: string, ctx: Record<string, unknown>): string {
@@ -471,10 +612,10 @@ function beautifyCustomEmailHtml(html: string, ctx: Record<string, unknown>): st
   const fileUrl = typeof ctx.fileUrl === "string" ? ctx.fileUrl : "";
   const viewUrl = typeof ctx.viewUrl === "string" ? ctx.viewUrl : "";
   if (fileUrl) {
-    out = linkifyPlainUrl(out, fileUrl, "下载附件");
+    out = linkifyPlainUrl(out, fileUrl);
   }
   if (viewUrl && viewUrl !== fileUrl) {
-    out = linkifyPlainUrl(out, viewUrl, "查看详情");
+    out = linkifyPlainUrl(out, viewUrl);
   }
   return out.replace(/\n/g, "<br>");
 }
@@ -490,7 +631,7 @@ export interface RenderedEmail {
 
 export async function renderTaskEmail(
   summary: RunSummary,
-  templates?: {
+  templates?: TemplateRenderExtra & {
     subject?: string | null;
     body?: string | null;
     /** 失败专用标题；null=回退 subject */
@@ -500,7 +641,7 @@ export async function renderTaskEmail(
     attachmentUrl?: string | null;
   },
 ): Promise<RenderedEmail> {
-  const ctx = buildTemplateContext(summary);
+  const ctx = buildTemplateContext(summary, templates);
   const logTag = { taskId: summary.taskId, runId: summary.executionId };
   const failed = summary.status !== "succeeded";
 
@@ -547,12 +688,12 @@ export async function renderTaskEmail(
     : null;
   const fallbackFileUrl = typeof ctx.fileUrl === "string" && ctx.fileUrl ? ctx.fileUrl : null;
   const attachmentUrl = renderedAttachmentUrl || fallbackFileUrl;
-  // 附件展示名：上游 fileName 优先（业务语义名，缺后缀从 URL 补齐 → "季度报表.csv"），
-  // fileName 缺失再从 URL 取最后一段。渲染时点解出并落库（attachment_filename），
-  // 中继不重复解名，配置/结果改动不影响旧 run。
+  // 附件展示名：与文件说明保持一致，使用 taskName + 文件后缀（由 buildTemplateContext
+  // 解出 fileDisplayName）；无文件信息时回退到旧逻辑（URL 兜底 / 上游 fileName）。
+  // 渲染时点解出并落库（attachment_filename），中继不重复解名，配置/结果改动不影响旧 run。
   const attachmentFilename =
     attachmentUrl != null && attachmentUrl !== ""
-      ? resolveAttachmentName(ctx.fileName, attachmentUrl)
+      ? resolveAttachmentName(ctx.fileDisplayName ?? ctx.fileName, attachmentUrl)
       : null;
 
   return { html, text, subject, attachmentUrl: attachmentUrl || null, attachmentFilename };
@@ -596,6 +737,8 @@ export async function prepareNotificationOutbox(
           subjectFailed: ctx.emailSubjectTemplateFailed,
           bodyFailed: ctx.emailBodyTemplateFailed,
           attachmentUrl: ctx.emailAttachmentUrlTemplate,
+          fieldAliases: ctx.fieldAliases,
+          nextRunAt: ctx.nextRunAt,
         },
       );
       out.email = {
@@ -659,6 +802,10 @@ export async function writePreparedOutbox(
   if (!prepared) {
     return;
   }
+  await lockTask(client, ctx.taskId, ctx.tenantId);
+  const executions = await client.$queryRaw<{ id: string }[]>`
+    SELECT id FROM task_execution WHERE id=${summary.executionId} AND task_id=${ctx.taskId} FOR UPDATE`;
+  if (!executions.length || summary.taskId !== ctx.taskId) throw new Error("notification execution mismatch");
   if (prepared.email) {
     await client.emailLog.create({
       data: {
@@ -678,10 +825,15 @@ export async function writePreparedOutbox(
     });
   }
   if (prepared.webhook) {
-    await client.$queryRawUnsafe("SELECT id FROM task WHERE id = ? FOR UPDATE", ctx.taskId);
     const state = await client.task.findUnique({
       where: { id: ctx.taskId },
-      select: { enabled: true, disabledReason: true, nextRunAt: true, disabledAt: true, version: true },
+      select: {
+        enabled: true,
+        disabledReason: true,
+        nextRunAt: true,
+        disabledAt: true,
+        version: true,
+      },
     });
     if (!state) throw new Error(`task ${ctx.taskId} not found; webhook state cannot be determined`);
     await client.webhookDelivery.create({
@@ -698,40 +850,5 @@ export async function writePreparedOutbox(
         ...(ctx.systemUserId ? { systemUserId: ctx.systemUserId } : {}),
       },
     });
-  }
-}
-
-/** 终态入 outbox（与执行终态同一事务写入则传 tx）。DB 写失败重抛回滚，防通知静默丢失；渲染失败只记日志不阻塞。 */
-export async function enqueueNotificationsFromRun(
-  ctx: NotifyContext,
-  summary: RunSummary,
-  tx?: Prisma.TransactionClient,
-): Promise<void> {
-  let prepared: PreparedOutbox | null;
-  try {
-    prepared = await prepareNotificationOutbox(ctx, summary);
-  } catch (error) {
-    logger.error(
-      { err: (error as Error).message, runId: summary.executionId },
-      "notification render failed, skipping outbox",
-    );
-    return;
-  }
-  if (!prepared) {
-    return;
-  }
-  try {
-    const client = tx ?? prisma;
-    await writePreparedOutbox(ctx, summary, prepared, client as Prisma.TransactionClient);
-  } catch (error) {
-    if ((error as { code?: string }).code === "P2002") {
-      // run_id 唯一：幂等命中，忽略
-      return;
-    }
-    logger.error(
-      { err: (error as Error).message, runId: summary.executionId },
-      "enqueue notifications failed",
-    );
-    throw error;
   }
 }

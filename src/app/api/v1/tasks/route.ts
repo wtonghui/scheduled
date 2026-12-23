@@ -37,6 +37,7 @@ export const GET = optionalAuth(async (req: NextRequest, auth): Promise<Response
       // 仅登录时按当前 token 收敛；未登录忽略 owner=token（保持全量只读）
       ownerTokenId: ownerToken && auth ? auth.tokenId : undefined,
       systemUserId,
+      businessGroup: searchParams.get("business_group") ?? undefined,
     };
     // ?mine=true + 已登录 → 仅本租户（全部可写）。
     // 否则（匿名或登录默认）→ 跨租户全量，按 viewer 标注 writable。

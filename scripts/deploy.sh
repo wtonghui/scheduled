@@ -32,14 +32,25 @@ if ((SKIP_BUILD == 0)); then docker build -t "$IMAGE" .; fi
 if ((SKIP_MIGRATE == 0)); then
   "${COMPOSE[@]}" run --rm --no-deps --entrypoint node scheduled scripts/migrate-deploy.mjs
   "${COMPOSE[@]}" run --rm --no-deps --entrypoint node scheduled node_modules/tsx/dist/cli.mjs prisma/seed.ts
+  # The old worker does not honor the Run queue switch. Stop the entire old
+  # service and let PM2 drain its worker before syncing schedules and switching.
+  "${COMPOSE[@]}" stop scheduled
+  "${COMPOSE[@]}" run --rm --no-deps --entrypoint node scheduled node_modules/tsx/dist/cli.mjs scripts/enable-run-queue.ts
+  "${COMPOSE[@]}" run --rm --no-deps --entrypoint node scheduled scripts/check-relations.mjs --drop --allow-terminal-orphans
 else
-  echo "跳过迁移：仅用于已核验 schema 向后兼容的应用回滚"
+  echo "跳过迁移和队列切换：仅用于已核验兼容 Run 队列的应用回滚"
 fi
 "${COMPOSE[@]}" up -d --no-build
 
 for ((attempt=0; attempt<60; attempt++)); do
-  if curl --fail --silent --max-time 5 "http://localhost:${PORT}/api/v1/readyz" >/dev/null; then
-    echo "部署验证通过（数据库、邮件、Worker 就绪）：$IMAGE"
+  if curl --fail --silent --max-time 5 "http://localhost:${PORT}/api/v1/readyz" >/dev/null &&
+    "${COMPOSE[@]}" exec -T scheduled node -e '
+      const { execFileSync } = require("node:child_process");
+      const output = execFileSync(process.execPath, ["node_modules/pm2/bin/pm2", "jlist"], { timeout: 5000 });
+      const online = new Set(JSON.parse(output).filter(app => app.pm2_env.status === "online").map(app => app.name));
+      process.exit(["web", "worker", "scheduler", "notifier"].every(name => online.has(name)) ? 0 : 1);
+    ' 2>/dev/null; then
+    echo "部署验证通过（Web、Scheduler、Worker、Notifier 就绪）：$IMAGE"
     exit 0
   fi
   sleep 5

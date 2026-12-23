@@ -29,6 +29,42 @@ export const taskInFlight = new Gauge({
   help: "currently running tasks",
 });
 
+export const taskStartLag = new Histogram({
+  name: "scheduled_start_lag_seconds",
+  help: "First scheduled attempt latency in seconds",
+  labelNames: ["phase"],
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 900, 3600, 86400],
+});
+
+export const attemptsStarted = new Counter({
+  name: "scheduled_attempts_started_total",
+  help: "Started execution attempts by first or retry",
+  labelNames: ["kind"],
+});
+
+export const workerSlotRatio = new Gauge({
+  name: "scheduled_worker_slot_ratio", help: "Fraction of occupied worker execution slots",
+});
+export const queueOldest = new Gauge({
+  name: "scheduled_oldest_ready_seconds", help: "Age of oldest due work by queue in seconds",
+  labelNames: ["queue"],
+});
+export const recentMisfires = new Gauge({
+  name: "scheduled_misfires_5m", help: "Missed schedules skipped or materialized for replay in five minutes",
+});
+export const overlapSkips = new Gauge({
+  name: "scheduled_overlap_skips_5m", help: "Overlap skips in five minutes",
+});
+export const waitingCallbacks = new Gauge({
+  name: "scheduled_waiting_callbacks", help: "Accepted asynchronous executions awaiting a callback",
+});
+export const verificationPending = new Gauge({
+  name: "scheduled_verification_pending", help: "Interrupted executions and undecided misfires",
+});
+export const maxConsecutiveFailures = new Gauge({
+  name: "scheduled_max_consecutive_failures", help: "Largest current consecutive terminal failure count",
+});
+
 export const taskClaimDurationMs = new Histogram({
   name: "scheduled_claim_duration_ms",
   help: "claim round duration in milliseconds by phase (read/write)",

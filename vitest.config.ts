@@ -10,7 +10,6 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": resolve(__dirname, "./src"),
-      "@worker": resolve(__dirname, "./worker"),
     },
   },
   test: {
@@ -22,13 +21,15 @@ export default defineConfig({
     fileParallelism: true,
     coverage: {
       provider: "v8",
-      include: ["src/**/*.ts", "worker/**/*.ts"],
+      include: ["src/**/*.ts", "scheduler/**/*.ts", "worker/**/*.ts", "notifier/**/*.ts"],
       exclude: [
         "src/app/**",
         "src/lib/api-client.ts", // 浏览器侧 fetch 封装，由 E2E 覆盖
         "src/lib/openapi.ts",
         "src/mail/emails/**",
         "src/server.ts",
+        "scheduler/index.ts",
+        "notifier/index.ts",
         "worker/index.ts", // 进程入口（信号/循环）——集成级
         "worker/runner.ts", // 池编排胶水——经 worker-exec 集成覆盖
         "**/*.d.ts",

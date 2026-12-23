@@ -62,6 +62,15 @@ it("keeps the strict version available when explicitly selected", async () => {
   await expect(applyMigrations({ query }, directory, { historyMode: "strict" })).rejects.toThrow(/failed|unfinished/i);
 });
 
+it("blocks startup after an unfinished Run queue migration", async () => {
+  const name = "20261221000400_run_queue";
+  const { directory, query } = await fixture([{ migration_name: name }]);
+  await mkdir(join(directory, name));
+  await expect(applyMigrations({ query }, directory, { startupUpgrade: true })).rejects.toThrow(name);
+  expect(query.mock.calls.some(([sql]) => sql.includes("RELEASE_LOCK"))).toBe(true);
+  expect(query.mock.calls.some(([sql]) => sql.startsWith("INSERT INTO"))).toBe(false);
+});
+
 it("retains fixed-permission handling for new SQL in original mode", async () => {
   const { directory, query } = await fixture([{ migration_name: "001" }]);
   await writeFile(join(directory, "002", "migration.sql"), "CREATE TABLE `child` (`id` INT);\nALTER TABLE `child` ADD CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `parent`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE;");

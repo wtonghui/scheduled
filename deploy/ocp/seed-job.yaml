@@ -2,7 +2,7 @@
 # scheduled 首次部署（OCP）：迁移 + 种子 一次性 Job
 #
 # 只做两件事（均幂等，可重复执行）：
-#   1. initContainer：prisma migrate deploy（应用 schema）
+#   1. initContainer：无外键迁移（应用 schema）
 #   2. container：prisma/seed.ts —— 仅引导 default 租户 + bootstrap token
 #      （APP_BOOTSTRAP_TOKEN 的 SHA-256 哈希写入 api_token），不插入任何示例任务
 #
@@ -47,7 +47,7 @@ spec:
           env:
             - name: NODE_ENV
               value: "production"
-          command: ["npx", "prisma", "migrate", "deploy"]
+          command: ["node", "scripts/migrate-deploy.mjs"]
       containers:
         - name: seed
           image: <REGISTRY>/scheduled:<TAG>

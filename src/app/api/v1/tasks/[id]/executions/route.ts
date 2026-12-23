@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 import { optionalAuth } from "@/modules/auth/middleware";
-import { listByTaskAny } from "@/modules/execution/repository";
+import { listByTaskAny } from "@/modules/attempt/repository";
 import { ok, fail } from "@/lib/api-envelope";
 
 /**

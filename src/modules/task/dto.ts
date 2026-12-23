@@ -129,7 +129,6 @@ export const PreviewNextRunSchema = z
   .refine((d) => d.holidayPolicy === "drop" || d.skipHolidays, {
     message: "holidayPolicy requires skipHolidays=true",
   });
-export type PreviewNextRunInput = z.infer<typeof PreviewNextRunSchema>;
 
 /** 调度三选一：cron / 固定间隔 / 一次性时刻，恰好一个非空。 */
 export function isValidScheduleTriple(input: {
@@ -146,6 +145,15 @@ export function isValidScheduleTriple(input: {
   return [hasCron, hasInterval, hasRunAt].filter(Boolean).length === 1;
 }
 
+const MisfirePolicy = z.enum(["skip", "fire_once", "catch_up", "manual"]);
+const MisfireGrace = z.number().int().min(0).max(86400000);
+const resourceFields = {
+  callbackTimeoutMs: z.number().int().min(1000).max(604800000).nullable().optional(),
+  concurrencyLimit: z.number().int().min(1).max(10000).nullable().optional(),
+  priority: z.number().int().min(0).max(10).optional(),
+  businessGroup: z.string().trim().min(1).max(64).nullable().optional(),
+};
+
 export const CreateTaskSchema = z
   .object({
     name: z.string().trim().min(1, "name is required").max(191, "name too long"),
@@ -155,6 +163,9 @@ export const CreateTaskSchema = z
     timezone: TimezoneSchema.optional(),
     retryDelayMs: RetryDelayMsSchema.optional(),
     overlapPolicy: OverlapPolicySchema.default("skip"),
+    misfirePolicy: MisfirePolicy.default("skip"),
+    misfireGraceMs: MisfireGrace.nullable().optional(),
+    ...resourceFields,
     endsAt: EndsAtSchema.optional(),
     maxRuns: MaxRunsSchema.optional(),
     startsAt: StartsAtSchema.optional(),
@@ -165,6 +176,7 @@ export const CreateTaskSchema = z
     enabled: z.boolean().default(true),
     // 重试次数：失败后的重试上限（初试之外，0=不重试）；总尝试 = maxAttempts + 1
     maxAttempts: z.number().int().min(0).max(10).default(3),
+    retryUnknownResult: z.boolean().default(true),
     timeoutMs: z.number().int().min(1000).max(7_200_000).default(30_000),
     recipients: z
       .array(z.string().email("invalid recipient email"))
@@ -205,8 +217,6 @@ export const CreateTaskSchema = z
     message: "holidayPolicy requires skipHolidays=true",
   });
 
-export type CreateTaskInput = z.infer<typeof CreateTaskSchema>;
-
 /** PATCH：可更新字段子集 + version（乐观并发必填）。 */
 export const UpdateTaskSchema = z
   .object({
@@ -217,6 +227,9 @@ export const UpdateTaskSchema = z
     timezone: TimezoneSchema.nullable().optional(),
     retryDelayMs: RetryDelayMsSchema.nullable().optional(),
     overlapPolicy: OverlapPolicySchema.optional(),
+    misfirePolicy: MisfirePolicy.optional(),
+    misfireGraceMs: MisfireGrace.nullable().optional(),
+    ...resourceFields,
     endsAt: EndsAtSchema.nullable().optional(),
     maxRuns: MaxRunsSchema.nullable().optional(),
     startsAt: StartsAtSchema.nullable().optional(),
@@ -227,6 +240,7 @@ export const UpdateTaskSchema = z
     enabled: z.boolean().optional(),
     // 重试次数：失败后的重试上限（初试之外，0=不重试，与创建同语义）
     maxAttempts: z.number().int().min(0).max(10).optional(),
+    retryUnknownResult: z.boolean().optional(),
     timeoutMs: z.number().int().min(1000).max(7_200_000).optional(),
     recipients: z.array(z.string().email("invalid recipient email")).optional(),
     notifyOn: z.array(NotifyOnSchema).optional(),
@@ -315,15 +329,12 @@ export const UpdateTaskSchema = z
     },
   );
 
-export type UpdateTaskInput = z.infer<typeof UpdateTaskSchema>;
-
 /** 密钥交接：读/转供接收方验签的任务密钥（webhookSecret / execSignSecret 二选一）。 */
 export const RotateSignSecretSchema = z.object({
   key: z.enum(["webhookSecret", "execSignSecret"], {
     error: "key must be webhookSecret or execSignSecret",
   }),
 });
-export type RotateSignSecretInput = z.infer<typeof RotateSignSecretSchema>;
 
 /** 校验 payload 与 taskType 匹配（I/O 边界 fail-fast）。 */
 export function validatePayloadForType(

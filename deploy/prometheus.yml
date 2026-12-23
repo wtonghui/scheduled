@@ -6,6 +6,10 @@ scrape_configs:
   - job_name: scheduled-worker
     static_configs:
       - targets: ["scheduled:9464"]
+  # Enable only with NOTIFIER_MODE=standalone
+  # - job_name: scheduled-notifier
+  #   static_configs:
+  #     - targets: ["scheduled:9465"]
   - job_name: scheduled-web
     metrics_path: /api/v1/metrics
     static_configs:

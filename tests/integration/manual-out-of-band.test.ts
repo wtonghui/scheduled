@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "../../src/lib/db";
 import * as taskService from "../../src/modules/task/service";
-import { claimDueItems, reconcileOrphanExecutions } from "../../worker/scheduler";
+import { claimDueItems } from "../../worker/legacy-claim";
+import { reconcileOrphanExecutions } from "../../scheduler/recovery";
 import { cleanupTenant, createTestTenant, createTestToken } from "./helpers";
 
 /**

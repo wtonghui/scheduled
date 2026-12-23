@@ -80,16 +80,3 @@ export function forbidden(message = "forbidden"): NextResponse {
     { status: 403 },
   );
 }
-
-/** 路由处理器包装：未捕获异常 → 统一错误信封。 */
-export function apiRoute<T>(
-  handler: () => Promise<NextResponse<ApiEnvelope<T>>>,
-): () => Promise<NextResponse> {
-  return async () => {
-    try {
-      return await handler();
-    } catch (error) {
-      return fail(error);
-    }
-  };
-}

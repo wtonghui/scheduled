@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { startMetricsServer } from "../../worker/metrics-server";
+import { startMetricsServer } from "../../src/lib/metrics-server";
 import { taskRunsTotal } from "../../src/lib/metrics";
 
 it("exposes the worker registry in its own HTTP process endpoint", async () => {

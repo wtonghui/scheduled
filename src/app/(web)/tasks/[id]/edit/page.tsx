@@ -41,6 +41,7 @@ interface TaskDetail {
   enabled: boolean;
   maxAttempts: number;
   timeoutMs: number;
+  callbackTimeoutMs: number | null;
   recipients: string[];
   notifyOn: string[];
   webhookUrl: string | null;
@@ -154,6 +155,7 @@ export default function EditTaskPage() {
       emailBodyTemplateFailed: values.emailBodyTemplateFailed ?? null,
       emailAttachmentUrlTemplate: values.emailAttachmentUrlTemplate ?? null,
       taskType: values.taskType,
+      callbackTimeoutMs: values.callbackTimeoutMs,
       payload:
         values.taskType === "http"
           ? {
@@ -212,6 +214,7 @@ export default function EditTaskPage() {
         initial={{
           name: task.name,
           taskType: task.taskType,
+          callbackTimeoutMs: task.callbackTimeoutMs,
           cron: task.cron,
           scheduleIntervalSeconds: task.scheduleIntervalSeconds,
           runAt: task.runAt,

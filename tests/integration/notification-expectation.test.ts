@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "../../src/lib/db";
-import { registerDefaultExecutors } from "../../src/modules/execution/register";
-import { runTaskWithScheduledAt } from "../../src/modules/execution/service";
+import { registerDefaultExecutors } from "../../src/executors/register";
+import { runTaskWithScheduledAt } from "../../src/modules/attempt/service";
 import type { NotifySnapshot } from "../../src/modules/notification/service";
 import { cleanupTenant, createTestTenant, createTestToken } from "./helpers";
 

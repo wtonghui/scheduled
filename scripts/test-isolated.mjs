@@ -7,9 +7,12 @@ const url = new URL(databaseUrl);
 if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || !/_(test|audit)$/.test(url.pathname)) {
   throw new Error("Isolated tests require a loopback database whose name ends in _test or _audit");
 }
+// 与 .env.example 一致，避免 OB 默认 +08:00 将 UTC 的计划误判为迟到八小时。
+if (!url.searchParams.has("timezone")) url.searchParams.set("timezone", "Z");
 const env = {
   ...process.env,
-  DATABASE_URL: databaseUrl,
+  DATABASE_URL: url.toString(),
+  MIGRATION_FOREIGN_KEY_MODE: "application",
   NODE_ENV: "test",
   APP_BOOTSTRAP_TOKEN: "isolated-test-bootstrap-0123456789",
   PAYLOAD_ENCRYPTION_KEY: "a".repeat(64),

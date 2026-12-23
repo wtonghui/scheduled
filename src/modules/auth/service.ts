@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db";
+import { lockTenant } from "@/lib/relations";
 import { AppError } from "@/lib/errors";
 import { generateToken, hashToken, safeEqual, type GeneratedToken } from "./tokens";
 
@@ -59,17 +60,20 @@ export async function createApiToken(input: CreateTokenInput): Promise<CreatedTo
   assertValidScopes(input.scopes ?? []);
 
   const generated: GeneratedToken = generateToken();
-  const row = await prisma.apiToken.create({
-    data: {
-      tokenHash: generated.tokenHash,
-      prefix: generated.prefix,
-      lastFour: generated.lastFour,
-      name: input.name,
-      scopes: input.scopes ?? [],
-      tenantId: input.tenantId,
-      expiresAt: input.expiresAt,
-      createdBy: input.createdBy,
-    },
+  const row = await prisma.$transaction(async (tx) => {
+    await lockTenant(tx, input.tenantId);
+    return tx.apiToken.create({
+      data: {
+        tokenHash: generated.tokenHash,
+        prefix: generated.prefix,
+        lastFour: generated.lastFour,
+        name: input.name,
+        scopes: input.scopes ?? [],
+        tenantId: input.tenantId,
+        expiresAt: input.expiresAt,
+        createdBy: input.createdBy,
+      },
+    });
   });
 
   return {

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { decryptSecret } from "../../src/lib/crypto";
 import { prisma } from "../../src/lib/db";
 import * as taskService from "../../src/modules/task/service";
-import { claimDueItems } from "../../worker/scheduler";
+import { claimDueItems } from "../../worker/legacy-claim";
 import { cleanupTenant, createTestTenant, createTestToken } from "./helpers";
 
 /**

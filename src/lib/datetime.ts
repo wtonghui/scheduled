@@ -15,6 +15,14 @@ export function toBeijingIso(date: Date): string {
 }
 
 /**
+ * Date → "YYYY-MM-DD HH:mm:ss"（北京时间墙钟，无 T/毫秒/偏移——人读格式）。
+ * 邮件模板展示用；机器解析请用 toBeijingIso（带偏移无歧义）。
+ */
+export function toBeijingDateTime(date: Date): string {
+  return DateTime.fromJSDate(date).setZone(API_TIMEZONE).toFormat("yyyy-MM-dd HH:mm:ss");
+}
+
+/**
  * 深度遍历响应体：Date 实例 → 带偏移 ISO 字符串，其余原样返回。
  * 仅递归普通对象与数组；Buffer/类实例等非普通对象整体透传，避免被拆散。
  */

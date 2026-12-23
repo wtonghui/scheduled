@@ -1,11 +1,12 @@
 import http from "node:http";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "../../src/lib/db";
-import { registerDefaultExecutors } from "../../src/modules/execution/register";
-import { runTaskWithScheduledAt } from "../../src/modules/execution/service";
+import { registerDefaultExecutors } from "../../src/executors/register";
+import { runTaskWithScheduledAt } from "../../src/modules/attempt/service";
 import * as taskService from "../../src/modules/task/service";
-import { runEmailRelayOnce } from "../../worker/relay";
-import { runWebhookRelayOnce } from "../../worker/webhook-relay";
+import { runEmailRelayOnce } from "../../notifier/email";
+import { runNotifierRound } from "../../notifier/round";
+import { runWebhookRelayOnce } from "../../notifier/webhook";
 import { cleanupTenant, createTestTenant, createTestToken } from "./helpers";
 
 /**
@@ -144,6 +145,22 @@ describe("notification relay proofs", () => {
     await cleanupTenant(tenantId);
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
   });
+
+  it("two notifier rounds deliver each channel once without changing execution success", async () => {
+    hookHits = [];
+    const task = await taskService.create(tenantId, ownerTokenId, {
+      name: "notifier", cron: "*/5 * * * *", taskType: "http",
+      payload: { url: baseUrl + "/ok", method: "GET" },
+      recipients: ["ops@example.com"], webhookUrl: baseUrl + "/hook",
+    });
+    const { executionId } = await runTaskWithScheduledAt(await loadTaskDef(task.id), new Date(), "scheduled");
+    await Promise.all([runNotifierRound(), runNotifierRound()]);
+    await runNotifierRound();
+    expect(hookHits).toHaveLength(1);
+    expect(await prisma.webhookDelivery.findUnique({ where: { runId: executionId } })).toMatchObject({ status: "sent" });
+    expect(await prisma.emailLog.findMany({ where: { runId: executionId } })).toMatchObject([{ status: "sent" }]);
+    expect(await prisma.taskExecution.findUnique({ where: { id: executionId } })).toMatchObject({ status: "succeeded" });
+  }, 30000);
 
   it("failed→retry→sent：500 先进 failed，到时重投 sent", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0);

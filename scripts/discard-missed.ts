@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { advanceMissedRuns } from "../worker/scheduler";
+import { advanceMissedRuns } from "../scheduler/misfire";
 import { prisma } from "../src/lib/db";
 
 if (!process.argv.includes("--discard-overdue")) {

@@ -32,7 +32,7 @@ export function renderTemplate(
 }
 
 /** 按点号路径逐级取值；任一层 undefined 即整体 undefined。 */
-function resolvePath(path: string, context: Record<string, unknown>): unknown {
+export function resolvePath(path: string, context: Record<string, unknown>): unknown {
   const parts = path.split(".");
   let current: unknown = context;
   for (const part of parts) {

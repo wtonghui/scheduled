@@ -46,7 +46,7 @@ export const DELETE = requireAuth({ scopes: ["tasks:write"] })(
   async (_req: NextRequest, auth, ctx: Ctx): Promise<Response> => {
     try {
       const { id } = await ctx.params;
-      await taskService.remove(auth.tenantId, id);
+      await taskService.remove(auth.tenantId, id, auth.tokenId);
       return noContent();
     } catch (error) {
       return fail(error);

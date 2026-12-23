@@ -24,10 +24,6 @@ export function buildTaskSignature(
   return `${SIGNATURE_PREFIX}${timestampSec},v1=${signature}`;
 }
 
-export function signWebhook(body: string | Buffer, secret: string): string {
-  return buildTaskSignature(secret, Math.floor(Date.now() / 1000), body);
-}
-
 export interface VerifiedSignature {
   timestamp: number;
   valid: boolean;

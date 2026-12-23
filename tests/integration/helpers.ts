@@ -1,8 +1,9 @@
 import { prisma } from "../../src/lib/db";
+import type { Prisma } from "@prisma/client";
 import { createApiToken } from "../../src/modules/auth/service";
 
 /**
- * 集成测试助手：创建独立租户 + token，结束后级联清理。
+ * 集成测试助手：创建独立租户 + token，结束后显式清理关联。
  * 每个测试文件使用唯一租户名，避免与 seed 的默认租户冲突。
  */
 
@@ -56,7 +57,7 @@ export async function createTestTask(
       cron: "cron" in overrides ? (overrides.cron ?? null) : "*/5 * * * *",
       scheduleIntervalSeconds: overrides.scheduleIntervalSeconds ?? null,
       taskType: overrides.taskType ?? "noop",
-      payload: overrides.payload ?? {},
+      payload: (overrides.payload ?? {}) as Prisma.InputJsonValue,
       enabled: overrides.enabled ?? true,
       maxAttempts: overrides.maxAttempts ?? 3,
       timeoutMs: overrides.timeoutMs ?? 30_000,
@@ -69,13 +70,17 @@ export async function createTestTask(
 }
 
 export async function cleanupTenant(tenantId: string) {
+  await prisma.taskAudit.deleteMany({ where: { tenantId } });
   // 注意删除顺序：email_log/webhook_delivery 经 run_id FK 引用 task_execution
   await prisma.emailLog.deleteMany({ where: { tenantId } });
   await prisma.webhookDelivery.deleteMany({ where: { tenantId } });
   await prisma.taskExecution.deleteMany({
     where: { task: { tenantId } },
   });
+  await prisma.taskRun.deleteMany({ where: { tenantId } });
+  await prisma.taskSchedule.deleteMany({ where: { tenantId } });
   await prisma.task.deleteMany({ where: { tenantId } });
+  await prisma.fieldAlias.deleteMany({ where: { token: { tenantId } } });
   await prisma.apiToken.deleteMany({ where: { tenantId } });
   await prisma.tenant.delete({ where: { id: tenantId } }).catch(() => {});
 }

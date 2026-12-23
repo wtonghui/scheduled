@@ -17,7 +17,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **双进程架构**：
 - **Web**（`src/app`，Next.js 16 App Router）：REST API 路由（`src/app/api/v1/**/route.ts`）+ Web 控制台（`src/app/(web)/`）。
-- **Worker**（`worker/`，独立 tsx 常驻进程）：轮询领取到期任务 → 有界并发执行 → 邮件/Webhook outbox 中继。**不会随 `next dev` 启动**，需单独运行。
+- **Scheduler**（`scheduler/`）：扫描到期计划，为已切换租户写入 Run 队列。
+- **Worker**（`worker/`）：消费 Run 队列，兼容旧版领取路径，执行任务并维护租约。
+- **Notifier**（`notifier/`）：消费邮件和 Webhook outbox，根据配置独立运行或随 Worker 运行。后台进程需单独启动。
 
 **DB**：MySQL 8 + Prisma 7（driver adapter `@prisma/adapter-mariadb`）。表：`task` / `task_execution` / `email_log` / `webhook_delivery` / `api_token` / `tenant` / `worker_lease`。
 
@@ -76,7 +78,7 @@ npm run coverage
 
 通用设施在 `src/lib/`：`config`（环境解析）、`cron`（解析/next-run/调度互斥校验）、`crypto`（AES-256-GCM）、`ssrf`、`db`、`logger`（pino）、`retry`、`metrics`（prom-client）、`api-envelope`（统一响应信封装）、`openapi`。邮件经 `src/mail/port.ts` 端口 + 适配器实现（smtp/http/pickup/json）。
 
-### 调度模型（`src/lib/cron.ts` + `worker/scheduler.ts`）
+### 调度模型（`src/lib/cron.ts` + `scheduler/planner.ts`）
 
 - 调度方式三选一：`cron`（5/6/7 段，7 段为 Quartz 式 `秒 分 时 日 月 周 年`；按任务 `timezone` 列解析，默认 `Asia/Shanghai`）**或** `scheduleIntervalSeconds`（固定间隔，顺延语义）**或** `runAt`（一次性绝对时刻，跑完自动停用），DTO 层 `isValidScheduleTriple` 强制恰有一个非空；`retryDelayMs` 为同次调度内重试等待基线（null=默认 1s 起；实际等待 0~min(封顶,基线×2ⁿ) 随机，封顶=max(30s,基线)）；`overlapPolicy`（skip/queue/run，默认 skip=今天行为）控制上次未结束时下次到点的行为；`endsAt`/`maxRuns` 为结束规则（可共存，谁先到谁停；仅重复调度，一次性任务禁配）；`startsAt` 为重复调度的开始时刻（首跑从此起算）；`skipHolidays`/`holidayPolicy`（drop/postpone）控制到点遇假日的行为（按任务时区墙钟日期调 `HOLIDAY_API_*` 内网接口，失败 fail-open 当工作日；run-now 不受影响）。
 - Worker 每轮单事务领取到期任务 → 写租约（`claimed_by` / `claimed_until`）→ 推进 `next_run_at`；正确性靠写谓词（tick 等值 + 条件 UPDATE 单语句裁决，不依赖行锁，任意 MySQL/MariaDB 版本多实例仍恰好一次；SKIP LOCKED 已删，见 `scheduler.ts` 注释）。
@@ -116,9 +118,19 @@ outbox 表按 `run_id` UNIQUE；执行、邮件、Webhook 各自以 run_id 串�
 - **worker 进程生命周期**：`SKIP LOCKED` 只保证"多实例并发领取安全"，**不保证"旧代码被换掉"**。部署/重启后务必确认没有残留的旧 worker（non-watch 的 `npx tsx worker/index.ts`、PM2 旧实例、多个 dev 进程可能并存）——旧代码 worker 会继续领取并误停任务（2026-08-21 事故根因：一个 9:14 启动、非 watch 的 worker 一直跑修复前代码，把任务逐个停用）。
 - **时区约定（2026-08-24 起固定）**：容器 `TZ: Asia/Shanghai`（`docker exec` 看库为 +08），但**应用会话经 `DATABASE_URL?...&timezone=Z` 强制 UTC**——调度比较（`NOW()` 与写入的 `next_run_at`）一律按 UTC 自洽。原因：Prisma 7 driver-adapter 把 JS Date 序列化为 UTC 固化值、不受进程 TZ 影响，若与服务器时钟基准不同会差 8h；容器 +08 只是运维可见性。**裸 `mysql2` 默认 `timezone:'local'`，传 JS Date 产生 ±8h 偏移**（曾致恢复任务延后 8 小时才到期）——运维/恢复脚本请用 SQL 端时间（`DATE_ADD(NOW(), ...)`）或走 Prisma，不要裸 mysql2 传 Date。改连接串时勿删 `timezone=Z`。**对外时间戳契约（2026-08-25 起）**：存储保持 UTC，但 REST 响应、完成邮件、webhook payload 里的时间一律序列化为带 `+08:00` 偏移的 ISO 8601（北京时间）——REST 在 `api-envelope.ts` 的 `ok()` 经 `src/lib/datetime.ts`（luxon）收口，邮件/webhook 在 `notification/service.tsx` 用 `toBeijingIso`；前端 `toLocaleString()` 直接可用，勿在展示层再手写 UTC 转换。幂等键里的 `toISOString()` 是内部标识，勿改成带偏移格式。
 - **改 `worker/` 的调度/领取逻辑**：必须考虑 SKIP LOCKED 并发（不支持时自动退化为条件 UPDATE 领取）、租约超时回收、不补跑语义；改 schema 后跑 `prisma:generate` + `migrate`。
-- **HTTP 执行器结果日志（`src/modules/execution/executors/http.ts`）**：2xx 结果完整写入 logger（`http task ok`）；body 按上限整包读取解析（JSON 失败保留原文），**不支持流式增量消费**（2026-10-19 移除 SSE/NDJSON 支持——空抽象与 safe 硬顶复杂度不划算，git 历史可找回）。改日志时注意：url 只记 origin+pathname（并入的 query params 属加密 secrets，别重新引入明文日志）。**任务执行请求签名**：env 有 `TASK_CALLBACK_SIGN_SECRET` 即全量附带 `X-Scheduled-Signature`/`X-Execution-Id`/`X-Trigger-Type(1/2/3)`（无开关；密钥与签名值永不进日志）。
+- **HTTP 执行器结果日志（`src/executors/http.ts`）**：2xx 结果完整写入 logger（`http task ok`）；body 按上限整包读取解析（JSON 失败保留原文），**不支持流式增量消费**（2026-10-19 移除 SSE/NDJSON 支持——空抽象与 safe 硬顶复杂度不划算，git 历史可找回）。改日志时注意：url 只记 origin+pathname（并入的 query params 属加密 secrets，别重新引入明文日志）。**任务执行请求签名**：env 有 `TASK_CALLBACK_SIGN_SECRET` 即全量附带 `X-Scheduled-Signature`/`X-Execution-Id`/`X-Trigger-Type(1/2/3)`（无开关；密钥与签名值永不进日志）。
 - **任务表单/回显**：任务只用 `cron` 字符串字段存储；结构化界面（`src/components/tasks/ScheduleBuilder.tsx` + `src/lib/schedule-builder.ts`）在前端做「结构化 spec ↔ cron 字符串」双向转换，编辑回显时同样在前端反解。
-- API 路由文件用 `@/`（→ `src`）与 `@worker`（→ `worker`）别名；import 别用相对路径跨大目录。
+- API 路由通过 `@/` 别名导入 `src/` 中的业务模块和基础设施。
 - 错误模型：`src/lib/errors.ts` 的 `AppError` → HTTP 状态映射；统一走 `api-envelope` 响应格式，不要直接 `NextResponse.json` 裸返回。
 - **MDX 文档页（Web 控制台 `/docs`，「接口文档」）**：`@next/mdx` 配置在 `next.config.ts`（`pageExtensions` 含 md/mdx；Turbopack 下 remark/rehype 插件必须用**字符串名**）。全局组件映射放 **`src/mdx-components.tsx`**（不是 `src/app/` 下——放错会回退到 `@mdx-js/react` 导致 RSC `createContext` 报错），导出 `useMDXComponents` 并把 `Note`/`Warn`/`Danger`/`PreBlock`（`src/components/docs/pre-block.tsx`，复制按钮）注册进 components。正文在 `src/app/(web)/docs/page.mdx`；**左侧吸顶目录在 `(web)/docs/layout.tsx`**（锚点与正文 `<h2 id>` 一一对应，改标题要同步）；接口表格可用 `<Method method="GET" />` 徽标。MDX 行内代码里**不要嵌套反引号**（会与定界符冲突被解析成 JS 表达式）。新增接口记得：更新 `page.mdx` 的接口清单「调用示例」列（每行一行真实 curl，含示例 token 与 `localhost:3000`），并在 `(web)/layout.tsx` 的 `NAV_ITEMS` 登记导航。
 - 生产不用 console.log（pino logger，见 hooks 规则）。
+
+<!-- BEGIN:nextjs-agent-rules -->
+
+# This is NOT the Next.js you know
+
+This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+
+This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+
+<!-- END:nextjs-agent-rules -->

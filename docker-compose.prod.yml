@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────
-# 生产 compose：单个应用容器，容器内 PM2 守护 web + worker 双进程。
+# 生产 compose：单应用容器，PM2 守护 Web、Scheduler、Worker 和 Notifier。
 # 数据库 = 已有独立 MySQL（经 .env.production 的 DATABASE_URL 连接，不随 compose 起库）。
 # 入口 = 直接暴露端口（web 容器 3000 → 宿主 8080），由外部网关/反代负责转发。
 # ─────────────────────────────────────────────────────────────
@@ -15,9 +15,13 @@ services:
     stop_grace_period: ${SCHEDULED_STOP_GRACE_PERIOD:-90s}
     expose:
       - "9464"
+      - "9465"
     environment:
-      # next start / prisma migrate 需要生产模式；worker 亦以 production 模式运行
       - NODE_ENV=production
+      - NOTIFIER_MODE=standalone
+      - RUN_UPGRADE_ON_STARTUP=false
+      - RUN_MIGRATIONS_ON_STARTUP=false
+      - RUN_SEED_ON_STARTUP=false
       - WORKER_METRICS_HOST=0.0.0.0
       - WORKER_METRICS_PORT=9464
     healthcheck:
@@ -26,4 +30,4 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 45s # 含 prisma migrate deploy + 双进程启动
+      start_period: 45s

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { fail, ok } from "@/lib/api-envelope";
 import { AppError } from "@/lib/errors";
 import { requireAuth } from "@/modules/auth/middleware";
-import { resolveInterruptedExecution } from "@/modules/execution/repository";
+import { resolveInterruptedExecution } from "@/modules/attempt/repository";
 
 export const runtime = "nodejs";
 const Input = z.object({ status: z.enum(["succeeded", "failed"]), note: z.string().trim().min(1).max(2000) });

@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { config } from "../../src/lib/config";
 import { computeNextRun } from "../../src/lib/cron";
 import { prisma } from "../../src/lib/db";
-import { claimDueItems, recoverWorkerState } from "../../worker/scheduler";
+import { claimDueItems } from "../../worker/legacy-claim";
+import { recoverWorkerState } from "../../scheduler/recovery";
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
 const tenants: string[] = [];
@@ -17,9 +18,13 @@ async function setup() {
   return createTestTask(tenant.id, { cron: "* * * * *" });
 }
 
-async function staleTick() {
+async function databaseNow() {
   const [clock] = await prisma.$queryRaw<Array<{ now: Date }>>`SELECT NOW(3) AS now`;
-  return new Date(clock.now.getTime() - config.WORKER_MISFIRE_GRACE_MS - 600_000);
+  return clock!.now.getTime();
+}
+
+async function staleTick() {
+  return new Date(await databaseNow() - config.WORKER_MISFIRE_GRACE_MS - 600_000);
 }
 
 describe("unclaimed schedule misfires", () => {
@@ -59,11 +64,11 @@ describe("unclaimed schedule misfires", () => {
         nextRunAt: await staleTick(),
       },
     });
-    const before = Date.now();
+    const before = await databaseNow();
     await claimDueItems("misfire-interval", 60, 200);
     const current = await prisma.task.findUniqueOrThrow({ where: { id: task.id } });
     expect(current.nextRunAt?.getTime()).toBeGreaterThanOrEqual(before + 60_000);
-    expect(current.nextRunAt?.getTime()).toBeLessThanOrEqual(Date.now() + 60_000);
+    expect(current.nextRunAt?.getTime()).toBeLessThanOrEqual(await databaseNow() + 60_000);
     expect(current.consumedRuns).toBe(0);
   });
 

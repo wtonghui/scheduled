@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildDegradedOutbox } from "../../src/modules/execution/service";
+import { buildDegradedOutbox } from "../../src/modules/attempt/service";
 import type { NotifyContext, RunSummary } from "../../src/modules/notification/service";
 import { buildWebhookPayload } from "../../src/modules/webhook/service";
 

@@ -4,8 +4,18 @@
  * - worker：tsx 常驻（调度/执行/中继）
  * Each container runs one worker; scale containers with distinct metric endpoints.
  */
+require("dotenv/config");
 module.exports = {
   apps: [
+    ...(process.env.NOTIFIER_MODE === "standalone" ? [{
+      name: "notifier",
+      cwd: "/app",
+      script: "node_modules/.bin/tsx",
+      args: "notifier/index.ts",
+      autorestart: true,
+      restart_delay: 2000,
+      kill_timeout: Math.max(60000, Number(process.env.SHUTDOWN_GRACE_MS || 10000) + 20000),
+    }] : []),
     {
       name: "web",
       cwd: "/app",
@@ -16,6 +26,15 @@ module.exports = {
       restart_delay: 2000,
       kill_timeout: 60000,
       time: true,
+    },
+    {
+      name: "scheduler",
+      cwd: "/app",
+      script: "node_modules/.bin/tsx",
+      args: "scheduler/index.ts",
+      autorestart: true,
+      restart_delay: 2000,
+      kill_timeout: 30000,
     },
     {
       name: "worker",

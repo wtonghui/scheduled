@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { prisma } from "../../src/lib/db";
 import { getMailService } from "../../src/mail/port";
-import { runEmailRelayOnce } from "../../worker/relay";
-import { runWebhookRelayOnce } from "../../worker/webhook-relay";
+import { runEmailRelayOnce } from "../../notifier/email";
+import { runWebhookRelayOnce } from "../../notifier/webhook";
 import { cleanupTenant, createTestTenant, createTestTask, createTestToken } from "./helpers";
 
 const tenants: string[] = [];

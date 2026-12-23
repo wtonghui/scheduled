@@ -53,6 +53,8 @@ const EnvSchema = z.object({
   WORKER_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(50),
   WORKER_METRICS_PORT: z.coerce.number().int().min(1).max(65535).default(9464),
   WORKER_METRICS_HOST: z.string().default("127.0.0.1"),
+  NOTIFIER_MODE: z.enum(["worker", "standalone"]).default("worker"),
+  NOTIFIER_METRICS_PORT: z.coerce.number().int().min(1).max(65535).default(9465),
   SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).max(45000).default(10000),
 
   // 对账硬期限余量：执行行 hard_deadline_at = 开跑 + maxExecutionLifetimeMs + 本余量。
@@ -133,5 +135,3 @@ export const config = {
   /** AES-256-GCM 原始密钥（32 字节 Buffer） */
   payloadEncryptionKey: Buffer.from(parsed.data.PAYLOAD_ENCRYPTION_KEY, "hex"),
 };
-
-export type Config = typeof config;

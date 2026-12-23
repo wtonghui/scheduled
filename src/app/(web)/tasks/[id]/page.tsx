@@ -15,6 +15,7 @@ import { useAuth } from "@/lib/auth-context";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { TaskHistory } from "./history";
 
 interface TaskDetail {
   id: string;
@@ -42,6 +43,7 @@ interface TaskDetail {
   disabledBy: string | null;
   maxAttempts: number;
   timeoutMs: number;
+  callbackTimeoutMs: number | null;
   recipients: string[];
   notifyOn: string[];
   webhookUrl: string | null;
@@ -58,6 +60,12 @@ interface TaskDetail {
 }
 
 interface Execution {
+  logicalRunId?: string;
+  attempts?: Execution[];
+  claimWorker?: string | null;
+  taskVersion?: number | null;
+  callbackJobId?: string | null;
+  hardDeadlineAt?: string | null;
   id: string;
   status: string;
   attempt: number;
@@ -74,6 +82,7 @@ const STATUS_TONE: Record<string, "ok" | "info" | "bad" | "warn" | "neutral"> = 
   succeeded: "ok",
   pending: "info",
   running: "info",
+  waiting_callback: "info",
   failed: "bad",
   timeout: "warn",
   dead: "bad",
@@ -124,6 +133,9 @@ export default function TaskDetailPage() {
 
   const [task, setTask] = useState<TaskDetail | null>(null);
   const [executions, setExecutions] = useState<Execution[]>([]);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [more, setMore] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [name, setName] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -138,12 +150,23 @@ export default function TaskDetailPage() {
       setTask(data);
       setName(data.name);
       setEnabled(data.enabled);
-      const ex = await api.get<Execution[]>(`/api/v1/tasks/${id}/executions?pageSize=20`);
-      setExecutions(ex.data);
+      if (data.writable && isAuthed) {
+        const query = new URLSearchParams({ page: String(historyPage) });
+        const executionId = new URLSearchParams(window.location.search).get("executionId");
+        if (executionId) query.set("executionId", executionId);
+        const ex = await api.get<{ items: Execution[]; more: boolean }>(`/api/v1/tasks/${id}/runs?${query}`);
+        setExecutions(ex.data.items);
+        setFocused(!!executionId);
+        setMore(ex.data.more);
+      } else {
+        const ex = await api.get<Execution[]>(`/api/v1/tasks/${id}/executions?pageSize=20`);
+        setExecutions(ex.data);
+        setMore(false);
+      }
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.status} ${err.message}` : String(err));
     }
-  }, [id]);
+  }, [id, isAuthed, historyPage]);
 
   useEffect(() => {
     load();
@@ -325,6 +348,7 @@ export default function TaskDetailPage() {
         : "不跳过",
     ],
     ["超时", `${task.timeoutMs}ms`],
+    ["执行方式", task.callbackTimeoutMs ? "异步回调 · 等待 " + task.callbackTimeoutMs / 1000 + " 秒" : "同步"],
     ...(persistedStop
       ? [
           [
@@ -431,7 +455,9 @@ export default function TaskDetailPage() {
         </pre>
       </Card>
 
+      {task.writable && isAuthed && <TaskHistory id={id} version={task.version} reload={load} />}
       <h2 className="mb-2.5 text-[15px] font-semibold text-text">执行记录</h2>
+      {focused && <a href={"/tasks/" + id} className="text-sm text-info">查看全部调度</a>}
       <p className="mb-2 text-[12px] text-text-muted">仅展示近 90 天记录，更早的已归档。</p>
       <Card className="overflow-hidden p-0">
         {executions.length === 0 ? (
@@ -468,7 +494,22 @@ export default function TaskDetailPage() {
                     <td className="px-4 py-2.5 font-mono text-xs text-text-muted">
                       {new Date(ex.scheduledAt).toLocaleString()}
                     </td>
-                    <td className="px-4 py-2.5">{ex.attempt}</td>
+                  <td className="px-4 py-2.5">{ex.attempts ? (
+                    <details open={focused || undefined}>
+                      <summary className="cursor-pointer text-info">{ex.attempts.length} 次尝试</summary>
+                      <div className="mt-2 w-72 space-y-2 break-words text-xs">
+                        <code className="break-all">{ex.logicalRunId}</code>
+                        {ex.attempts.map(a => <div key={a.id} className="border-t border-line pt-2">
+                          <strong>#{a.attempt}　{a.status}</strong>　{a.durationMs == null ? "—" : a.durationMs + " ms"}
+                          <p>{a.startedAt ? new Date(a.startedAt).toLocaleString() : "未开跑"} → {a.finishedAt ? new Date(a.finishedAt).toLocaleTimeString() : "—"}</p>
+                          <p className="text-text-muted">{a.taskVersion ? "配置 v" + a.taskVersion : "版本未记录"}　{a.claimWorker}</p>
+                          {a.callbackJobId && <p>下游任务 {a.callbackJobId}</p>}
+                          {a.status === "waiting_callback" && a.hardDeadlineAt && <p>等待回调至 {new Date(a.hardDeadlineAt).toLocaleString()}</p>}
+                          {a.error && <p className="text-bad">{String(a.error.message ?? a.error.class ?? "")}</p>}
+                        </div>)}
+                      </div>
+                    </details>
+                  ) : ex.attempt}</td>
                     <td className="px-4 py-2.5 font-mono text-xs text-text-muted">
                       {ex.durationMs != null ? `${ex.durationMs}ms` : "—"}
                     </td>
@@ -489,6 +530,10 @@ export default function TaskDetailPage() {
           </div>
         )}
       </Card>
+      {(more || historyPage > 1) && <div className="mt-3 flex justify-end gap-2">
+        <Button disabled={historyPage === 1} onClick={() => setHistoryPage(historyPage - 1)}>上一页</Button>
+        <Button disabled={!more} onClick={() => setHistoryPage(historyPage + 1)}>下一页</Button>
+      </div>}
     </div>
   );
 }

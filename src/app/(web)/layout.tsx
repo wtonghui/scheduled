@@ -16,7 +16,9 @@ import { useState } from "react";
  */
 
 const NAV_ITEMS = [
+  { href: "/", label: "监控" },
   { href: "/tasks", label: "任务" },
+  { href: "/incidents", label: "异常处理" },
   { href: "/emails", label: "邮件" },
   { href: "/docs", label: "接口文档" },
   { href: "/tokens", label: "API 令牌" },
@@ -56,7 +58,7 @@ function Topbar() {
             href={item.href}
             className={cn(
               "text-[13px] transition-colors",
-              pathname.startsWith(item.href)
+              (item.href === "/" ? pathname === "/" : pathname.startsWith(item.href))
                 ? "font-medium text-text"
                 : "text-text-muted hover:text-text",
             )}

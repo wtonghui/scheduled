@@ -5,7 +5,7 @@ import {
   downloadAttachment,
   resolveAttachment,
   sanitizeAttachmentFilename,
-} from "../../worker/relay";
+} from "../../notifier/email";
 
 /**
  * P0-2：附件下载逐跳 SSRF 复核（fetch 全 stub，不出网；初始 URL 用字面 IP，

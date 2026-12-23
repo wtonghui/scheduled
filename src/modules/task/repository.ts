@@ -1,4 +1,7 @@
 import { prisma } from "@/lib/db";
+import { lockTenant, lockToken } from "@/lib/relations";
+import { syncDefaultSchedules } from "@/modules/schedule/repository";
+import { recordVersion } from "@/modules/audit/service";
 import { AppError } from "@/lib/errors";
 import type { Prisma } from "@prisma/client";
 import { changedTaskFields, enqueueTaskUpdated } from "../webhook/task-events";
@@ -17,6 +20,11 @@ const TASK_SELECT = {
   timezone: true,
   retryDelayMs: true,
   overlapPolicy: true,
+  misfirePolicy: true,
+  misfireGraceMs: true,
+  priority: true,
+  concurrencyLimit: true,
+  businessGroup: true,
   endsAt: true,
   maxRuns: true,
   consumedRuns: true,
@@ -39,7 +47,9 @@ const TASK_SELECT = {
   disabledAt: true,
   disabledBy: true,
   maxAttempts: true,
+  retryUnknownResult: true,
   timeoutMs: true,
+  callbackTimeoutMs: true,
   recipients: true,
   notifyOn: true,
   version: true,
@@ -60,6 +70,7 @@ const ALL_TASK_SELECT = { ...TASK_SELECT, tenantId: true } satisfies Prisma.Task
 export type AllTaskProjection = Prisma.TaskGetPayload<{ select: typeof ALL_TASK_SELECT }>;
 
 export interface TaskListFilters {
+  businessGroup?: string;
   page: number;
   pageSize: number;
   enabled?: boolean;
@@ -81,6 +92,7 @@ function whereFor(tenantId: string, filters: TaskListFilters): Prisma.TaskWhereI
     ...(filters.q ? { name: { contains: filters.q } } : {}),
     ...(filters.ownerTokenId ? { ownerTokenId: filters.ownerTokenId } : {}),
     ...(filters.systemUserId ? { systemUserId: filters.systemUserId } : {}),
+    ...(filters.businessGroup ? { businessGroup: filters.businessGroup } : {}),
   };
 }
 
@@ -114,6 +126,7 @@ export async function listAllTasks(filters: TaskListFilters) {
     ...(filters.q ? { name: { contains: filters.q } } : {}),
     ...(filters.ownerTokenId ? { ownerTokenId: filters.ownerTokenId } : {}),
     ...(filters.systemUserId ? { systemUserId: filters.systemUserId } : {}),
+    ...(filters.businessGroup ? { businessGroup: filters.businessGroup } : {}),
   };
   // 同上：只读列表不走 $transaction，避免 P2028 事务启动超时。
   const [rows, total] = await Promise.all([
@@ -154,13 +167,20 @@ export async function createTask(
   ownerTokenId: string,
   data: Omit<Prisma.TaskCreateInput, "tenant" | "ownerToken">,
 ) {
-  return prisma.task.create({
-    data: {
-      ...data,
-      tenant: { connect: { id: tenantId } },
-      ownerToken: { connect: { id: ownerTokenId } },
-    },
-    select: TASK_SELECT,
+  return prisma.$transaction(async (tx) => {
+    await lockTenant(tx, tenantId);
+    await lockToken(tx, ownerTokenId, tenantId);
+    const task = await tx.task.create({
+      data: {
+        ...data,
+        tenant: { connect: { id: tenantId } },
+        ownerToken: { connect: { id: ownerTokenId } },
+      },
+      select: TASK_SELECT,
+    });
+    await syncDefaultSchedules(tx, [task.id]);
+    await recordVersion(tx, tenantId, ownerTokenId, "create", task);
+    return task;
   });
 }
 
@@ -170,7 +190,7 @@ export async function updateTaskWithVersion(
   id: string,
   data: Prisma.TaskUpdateInput,
   expectedVersion: number,
-  event?: { action: "update" | "pause" | "resume"; actorId: string | null },
+  event?: { action: "update" | "pause" | "resume"; actorId: string | null; rollbackFrom?: number; reset?: boolean },
 ): Promise<TaskProjection | null> {
   return prisma.$transaction(async (tx) => {
     await tx.$queryRawUnsafe(
@@ -186,7 +206,17 @@ export async function updateTaskWithVersion(
       if (!exists) throw new AppError(404, "NOT_FOUND", "task not found");
       throw new AppError(409, "VERSION_CONFLICT", "task was modified concurrently");
     }
+    await syncDefaultSchedules(tx, [id]);
     const after = await tx.task.findFirst({ where: { id, tenantId }, select: TASK_SELECT });
+    if (before && after) {
+      // 已有任务在首次编辑前补记当前配置，不杜撰历史操作者。
+      if (!await tx.taskAudit.findFirst({ where: {
+        tenantId, taskId: id, version: before.version, snapshot: { not: null },
+      }, select: { id: true } })) await recordVersion(tx, tenantId, null, "baseline", before);
+      await recordVersion(tx, tenantId, event?.actorId ?? null,
+        event?.rollbackFrom ? "rollback" : event?.action ?? "update", after, before,
+        event?.rollbackFrom ? "v" + event.rollbackFrom : event?.reset ? "reset_quota" : undefined);
+    }
     if (before && after && event) {
       await enqueueTaskUpdated(
         tx,
@@ -197,24 +227,5 @@ export async function updateTaskWithVersion(
       );
     }
     return after;
-  });
-}
-
-export async function deleteTaskByTenant(tenantId: string, id: string): Promise<boolean> {
-  const result = await prisma.task.deleteMany({ where: { id, tenantId } });
-  return result.count > 0;
-}
-
-/** worker 使用：按领取资格拉取到期无租约任务（禁用于请求路径）。 */
-export async function findDueTasks(now: Date, batchSize: number): Promise<Array<{ id: string }>> {
-  return prisma.task.findMany({
-    where: {
-      enabled: true,
-      nextRunAt: { lte: now },
-      OR: [{ claimedUntil: null }, { claimedUntil: { lt: now } }],
-    },
-    orderBy: { nextRunAt: "asc" },
-    take: batchSize,
-    select: { id: true },
   });
 }

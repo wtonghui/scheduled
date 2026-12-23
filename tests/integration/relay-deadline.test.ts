@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { prisma } from "../../src/lib/db";
-import { runEmailRelayOnce } from "../../worker/relay";
+import { runEmailRelayOnce } from "../../notifier/email";
 import { cleanupTenant, createTestTenant, createTestToken } from "./helpers";
 
 /**

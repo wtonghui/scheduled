@@ -3,29 +3,18 @@ import os from "node:os";
 import { config } from "../src/lib/config";
 import { prisma } from "../src/lib/db";
 import { logger } from "../src/lib/logger";
-import {
-  outboxDead,
-  outboxFailed,
-  outboxPending,
-  outboxPendingByTenant,
-  workerHeartbeats,
-} from "../src/lib/metrics";
-import { registerDefaultExecutors } from "../src/modules/execution/register";
+import { workerHeartbeats } from "../src/lib/metrics";
+import { registerDefaultExecutors } from "../src/executors/register";
 import { runArchiveOnce, purgeArchivedRows } from "./archive";
-import { runEmailRelayOnce } from "./relay";
+import { runNotifierRound } from "../notifier/round";
 import { createRunner } from "./runner";
-import { startMetricsServer } from "./metrics-server";
-import { createDispatcher } from "./dispatch";
+import { startMetricsServer } from "../src/lib/metrics-server";
+import { createDispatcher, createPollSignal } from "./dispatcher";
+import { createWorkerClaim } from "./claim";
+import { refreshQueueMetrics } from "./queue-metrics";
 import type { Server } from "node:http";
-import {
-  claimDueItems,
-  reclaimExpiredLeases,
-  reconcileOrphanExecutions,
-  renewTaskLeases,
-  recoverWorkerState,
-  releaseUnstartedClaims,
-} from "./scheduler";
-import { runWebhookRelayOnce } from "./webhook-relay";
+import { reconcileOrphanExecutions, recoverWorkerState } from "../scheduler/recovery";
+import { renewTaskLeases, releaseUnstartedClaims } from "./lease";
 
 /**
  * worker 进程入口（research.md §6 / FR-011）：
@@ -46,11 +35,13 @@ registerDefaultExecutors();
 
 /** 进程级中止信号：shutdown 超过宽限后 abort，所有在途执行被取消。 */
 const shutdownController = new AbortController();
+const poll = createPollSignal();
 const runner = createRunner(config.WORKER_MAX_CONCURRENCY, {
   abortSignal: shutdownController.signal,
+  onAvailable: poll.wake,
 });
 const dispatcher = createDispatcher(
-  (capacity) => claimDueItems(workerId, LEASE_SECONDS, Math.min(BATCH_SIZE, capacity)),
+  createWorkerClaim(workerId, LEASE_SECONDS, BATCH_SIZE),
   (items) => runner.submit(items), releaseUnstartedClaims,
 );
 let shuttingDown = false;
@@ -59,6 +50,7 @@ let metricsServer: Server | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let renewTimer: ReturnType<typeof setInterval> | null = null;
 let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+let sampling = false;
 /** 续租节拍：租约 1/4，上下各钳（2s~10s）。独立于心跳——对账/归档再慢也不耽误续命。 */
 const RENEW_INTERVAL_MS = Math.max(2000, Math.min(10000, LEASE_SECONDS * 250));
 /** 心跳节拍（名单公示/对账用）。 */
@@ -71,11 +63,11 @@ function sleep(ms: number): Promise<void> {
 /** 执行期续租（独立短 timer）：长任务不丢租约（只续自己认领的行，不影响主循环）。 */
 async function renewLeasesOnce(): Promise<void> {
   try {
-    const ids = [...runner.runningTaskIds];
-    const renewed = await renewTaskLeases(ids, workerId, LEASE_SECONDS);
-    if (ids.length > 0 && renewed < ids.length) {
+    const claims = runner.runningClaims;
+    const renewed = await renewTaskLeases(claims, workerId, LEASE_SECONDS);
+    if (renewed < claims.size) {
       logger.warn(
-        { expected: ids.length, renewed },
+        { expected: claims.size, renewed },
         "lease renewal missed some running tasks (reclaimed by another instance?)",
       );
     }
@@ -104,6 +96,12 @@ async function heartbeat(): Promise<void> {
       },
     });
     workerHeartbeats.inc({ worker_id: workerId });
+    if (!sampling) {
+      sampling = true;
+      void refreshQueueMetrics(config.WORKER_MAX_CONCURRENCY, runner.freeSlots)
+        .catch((error) => logger.warn({ err: error }, "queue metrics sampling failed"))
+        .finally(() => { sampling = false; });
+    }
   } catch (error) {
     logger.warn({ err: (error as Error).message }, "heartbeat failed");
   }
@@ -147,47 +145,6 @@ async function maintenanceTick(): Promise<void> {
   maintenanceInFlight = null;
 }
 
-/** 输出 outbox 待投递水位（中继通道内刷新）：pending=待投+在途，failed=等重试，dead=需手工 redrive。 */
-const knownOutboxTenants = new Set<string>();
-async function refreshOutboxGauge(): Promise<void> {
-  try {
-    const [emailGroups, webhookGroups, emailByTenant, webhookByTenant] = await Promise.all([
-      prisma.emailLog.groupBy({ by: ["status"], _count: { status: true } }),
-      prisma.webhookDelivery.groupBy({ by: ["status"], _count: { status: true } }),
-      prisma.emailLog.groupBy({ by: ["tenantId", "status"], _count: { _all: true } }),
-      prisma.webhookDelivery.groupBy({ by: ["tenantId", "status"], _count: { _all: true } }),
-    ]);
-    const sum = (groups: Array<{ status: string; _count: { status: number } }>, keys: string[]) =>
-      groups.filter((g) => keys.includes(g.status)).reduce((acc, g) => acc + g._count.status, 0);
-    outboxPending.set(
-      sum(emailGroups, ["pending", "in_progress"]) + sum(webhookGroups, ["pending", "in_progress"]),
-    );
-    outboxFailed.set(sum(emailGroups, ["failed"]) + sum(webhookGroups, ["failed"]));
-    outboxDead.set(sum(emailGroups, ["dead"]) + sum(webhookGroups, ["dead"]));
-    // 分租户水位（公平 skew 信号，P1-3）：只留有积压的租户，排空的删 label 防残留
-    const seen = new Set<string>();
-    const pendingByTenant = new Map<string, number>();
-    for (const g of [...emailByTenant, ...webhookByTenant]) {
-      if (g.status === "pending" || g.status === "in_progress") {
-        pendingByTenant.set(g.tenantId, (pendingByTenant.get(g.tenantId) ?? 0) + g._count._all);
-      }
-    }
-    for (const [tenant, value] of pendingByTenant) {
-      outboxPendingByTenant.set({ tenant }, value);
-      seen.add(tenant);
-      knownOutboxTenants.add(tenant);
-    }
-    for (const tenant of knownOutboxTenants) {
-      if (!seen.has(tenant)) {
-        outboxPendingByTenant.remove(tenant);
-        knownOutboxTenants.delete(tenant);
-      }
-    }
-  } catch {
-    // 指标刷新失败不中断
-  }
-}
-
 /**
  * 调度主循环：每轮只领取并发池还能接纳的量（freeSlots），提交后立即返回。
  * 不等待整批完成 → 单条长任务/流式只占自己的槽位，其他任务照常被领取执行。
@@ -198,14 +155,15 @@ async function runLoop(): Promise<void> {
     try {
       const free = runner.freeSlots;
       if (free > 0) {
-        await dispatcher.run(free);
+        const claimed = await dispatcher.run(free);
+        if (claimed >= Math.min(BATCH_SIZE, free) && runner.freeSlots > 0) poll.wake();
       }
       lastPollAt = Date.now();
     } catch (error) {
       logger.error({ err: (error as Error).message }, "poll cycle failed (will retry)");
     }
     if (!shuttingDown) {
-      await sleep(Math.max(100, INTERVAL_MS - (Date.now() - started)));
+      await poll.wait(Math.max(100, INTERVAL_MS - (Date.now() - started)));
     }
   }
 }
@@ -215,17 +173,7 @@ let currentRelayRound: Promise<void> | null = null;
 async function relayLoop(): Promise<void> {
   while (!shuttingDown) {
     const started = Date.now();
-    currentRelayRound = (async () => {
-      try {
-        void refreshOutboxGauge();
-        await Promise.allSettled([
-          runEmailRelayOnce(config.RELAY_BATCH_SIZE),
-          runWebhookRelayOnce(config.RELAY_BATCH_SIZE),
-        ]);
-      } catch (error) {
-        logger.error({ err: (error as Error).message }, "relay cycle failed (will retry)");
-      }
-    })();
+    currentRelayRound = runNotifierRound();
     await currentRelayRound;
     currentRelayRound = null;
     if (!shuttingDown) {
@@ -239,6 +187,7 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
     return;
   }
   shuttingDown = true;
+  poll.wake();
   const shutdownDeadline = Date.now() + config.SHUTDOWN_GRACE_MS;
   const dispatchStopped = dispatcher.stop().catch((error) => logger.warn({ err: error }, "claim drain failed"));
   const forceAbort = setTimeout(() => {
@@ -333,8 +282,7 @@ async function main(): Promise<void> {
   }
   await heartbeat();
 
-  // 中继走独立后台通道，与领取解耦
-  void relayLoop();
+  if (config.NOTIFIER_MODE === "worker") void relayLoop();
   await runLoop();
 }
 

@@ -2,12 +2,12 @@ import http from "node:http";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { config } from "../../src/lib/config";
 import { prisma } from "../../src/lib/db";
-import { registerDefaultExecutors } from "../../src/modules/execution/register";
-import { runTaskWithScheduledAt } from "../../src/modules/execution/service";
+import { registerDefaultExecutors } from "../../src/executors/register";
+import { runTaskWithScheduledAt } from "../../src/modules/attempt/service";
 import * as taskService from "../../src/modules/task/service";
 import { verifyWebhook } from "../../src/modules/webhook/signature";
-import { runEmailRelayOnce } from "../../worker/relay";
-import { runWebhookRelayOnce } from "../../worker/webhook-relay";
+import { runEmailRelayOnce } from "../../notifier/email";
+import { runWebhookRelayOnce } from "../../notifier/webhook";
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
 /**

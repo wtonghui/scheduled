@@ -5,6 +5,7 @@ generator client {
 
 datasource db {
   provider = "mysql"
+  relationMode = "prisma"
 }
 
 enum TaskType {
@@ -20,6 +21,7 @@ enum RunStatus {
   timeout
   dead
   interrupted
+  waiting_callback
   skipped // 上次未结束被跳过的到期 tick（overlapPolicy=skip 的审计行，不计入 maxRuns）
 }
 
@@ -43,6 +45,8 @@ enum TaskStopReason {
 }
 
 model Tenant {
+  concurrencyLimit  Int?              @map("concurrency_limit")
+  runQueueEnabled   Boolean           @default(false) @map("run_queue_enabled")
   id                String            @id @default(cuid())
   name              String            @db.VarChar(191)
   createdAt         DateTime          @default(now()) @map("created_at") @db.DateTime(6)
@@ -55,6 +59,10 @@ model Tenant {
 }
 
 model Task {
+  callbackTimeoutMs       Int?            @map("callback_timeout_ms")
+  concurrencyLimit        Int?            @map("concurrency_limit")
+  priority                Int             @default(0)
+  businessGroup           String?         @map("business_group") @db.VarChar(64)
   id                      String          @id @default(cuid())
   name                    String          @db.VarChar(191)
   cron                    String?         @db.VarChar(64)
@@ -77,6 +85,10 @@ model Task {
   disabledAt              DateTime?       @map("disabled_at") @db.DateTime(6) // 停用时刻
   disabledBy              String?         @map("disabled_by") @db.VarChar(191) // 停用人：手动=tokenId，自动=workerId
   maxAttempts             Int             @default(3) @map("max_attempts")
+  retryUnknownResult      Boolean         @default(true) @map("retry_unknown_result")
+  misfirePolicy           String          @default("skip") @map("misfire_policy") @db.VarChar(16)
+  misfireGraceMs          Int?            @map("misfire_grace_ms")
+  consecutiveFailures     Int             @default(0) @map("consecutive_failures")
   timeoutMs               Int             @default(30000) @map("timeout_ms")
   recipients              Json
   notifyOn                Json            @default("[\"succeeded\",\"failed\"]") @map("notify_on")
@@ -90,6 +102,7 @@ model Task {
   emailBodyTemplateFailed String?         @map("email_body_template_failed") @db.Text // 失败专用正文；null=回退成功模板
   nextRunAt               DateTime?       @map("next_run_at") @db.DateTime(6)
   claimedBy               String?         @map("claimed_by") @db.VarChar(64)
+  leaseToken              String?         @map("lease_token") @db.VarChar(36)
   claimedUntil            DateTime?       @map("claimed_until") @db.DateTime(6)
   version                 Int             @default(1)
   tenantId                String          @map("tenant_id")
@@ -104,6 +117,7 @@ model Task {
   @@index([nextRunAt, enabled])
   @@index([enabled, nextRunAt, claimedUntil]) // 认领读覆盖（任务 2）
   @@index([claimedUntil])
+  @@index([consecutiveFailures])
   @@index([tenantId, nextRunAt])
   @@index([tenantId, enabled])
   @@index([ownerTokenId])
@@ -111,7 +125,89 @@ model Task {
   @@map("task")
 }
 
+// 历史 taskId、actorId 为操作当时的标识，删除任务后保留脱敏审计。
+model TaskAudit {
+  id         BigInt   @id @default(autoincrement())
+  tenantId   String   @map("tenant_id") @db.VarChar(191)
+  taskId     String   @map("task_id") @db.VarChar(191)
+  actorId    String?  @map("actor_id") @db.VarChar(191)
+  action     String   @db.VarChar(32)
+  version    Int
+  subject    String?  @db.VarChar(191)
+  changes    Json
+  snapshot   Bytes?   @db.LongBlob
+  createdAt  DateTime @default(now()) @map("created_at") @db.DateTime(6)
+
+  @@index([tenantId, taskId, id])
+  @@map("task_audit")
+}
+
+model TaskSchedule {
+  id                       String @id @db.VarChar(191)
+  taskId                   String @map("task_id") @db.VarChar(191)
+  tenantId                 String @map("tenant_id") @db.VarChar(191)
+  version                  Int
+  enabled                  Boolean
+  cron                     String? @db.VarChar(64)
+  scheduleIntervalSeconds  Int? @map("schedule_interval_seconds")
+  runAt                    DateTime? @map("run_at") @db.DateTime(6)
+  timezone                 String @db.VarChar(64)
+  startsAt                 DateTime? @map("starts_at") @db.DateTime(6)
+  endsAt                   DateTime? @map("ends_at") @db.DateTime(6)
+  skipHolidays             Boolean @map("skip_holidays")
+  holidayPolicy            String @map("holiday_policy") @db.VarChar(16)
+  overlapPolicy            String @map("overlap_policy") @db.VarChar(16)
+  maxRuns                  Int? @map("max_runs")
+  consumedRuns             Int @map("consumed_runs")
+  nextRunAt                DateTime? @map("next_run_at") @db.DateTime(6)
+
+  @@index([taskId])
+  @@index([enabled, nextRunAt])
+  @@index([tenantId, enabled])
+  @@map("task_schedule")
+}
+
+model DownstreamLimit {
+  hostname         String @id @db.VarChar(255)
+  concurrencyLimit Int    @map("concurrency_limit")
+
+  @@map("downstream_limit")
+}
+
+model TaskRun {
+  downstreamHost    String?   @map("downstream_host") @db.VarChar(255)
+  reviewedAt        DateTime? @map("reviewed_at") @db.DateTime(6)
+  reviewedBy        String?   @map("reviewed_by") @db.VarChar(191)
+  scheduleId        String?   @map("schedule_id") @db.VarChar(191)
+  id                String    @id @default(uuid()) @db.VarChar(36)
+  taskId            String    @map("task_id") @db.VarChar(191)
+  tenantId          String    @map("tenant_id") @db.VarChar(191)
+  runKey            String    @unique @map("run_key") @db.VarChar(255)
+  scheduledAt       DateTime  @map("scheduled_at") @db.DateTime(6)
+  trigger           String    @db.VarChar(16)
+  status            String    @default("ready") @db.VarChar(16)
+  attempt           Int       @default(1)
+  nextAttemptAt     DateTime  @map("next_attempt_at") @db.DateTime(6)
+  claimToken        String?   @map("claim_token") @db.VarChar(36)
+  executionSnapshot Bytes     @map("execution_snapshot") @db.LongBlob
+  createdAt         DateTime  @default(now()) @map("created_at") @db.DateTime(6)
+  finishedAt        DateTime? @map("finished_at") @db.DateTime(6)
+
+  @@index([status, nextAttemptAt])
+  @@index([scheduleId, scheduledAt])
+  @@index([taskId, status])
+  @@index([tenantId, status])
+  @@index([downstreamHost, status])
+  @@index([finishedAt])
+  @@index([createdAt])
+  @@map("task_run")
+}
+
 model TaskExecution {
+  callbackJobId     String?           @map("callback_job_id") @db.VarChar(191)
+  callbackTokenHash String?           @map("callback_token_hash") @db.Char(64)
+  taskVersion       Int?              @map("task_version")
+  runId             String?           @map("run_id") @db.VarChar(36)
   id                String            @id @default(cuid())
   taskId            String            @map("task_id")
   idempotencyKey    String            @unique @map("idempotency_key") @db.VarChar(255)
@@ -120,6 +216,9 @@ model TaskExecution {
   finishedAt        DateTime?         @map("finished_at") @db.DateTime(6)
   hardDeadlineAt    DateTime?         @map("hard_deadline_at") @db.DateTime(6) // 开跑门写定的"物理上不可能还活着"期限（DB 时钟），对账超界判死唯一依据
   claimToken        String?           @map("claim_token") @db.VarChar(36)
+  claimWorker       String?           @map("claim_worker") @db.VarChar(64)
+  executionSnapshot Bytes?            @map("execution_snapshot") @db.LongBlob
+  logicalRunId      String?           @default(uuid()) @map("logical_run_id") @db.VarChar(36)
   claimExpiresAt    DateTime?         @map("claim_expires_at") @db.DateTime(6)
   nextAttemptAt     DateTime?         @map("next_attempt_at") @db.DateTime(6)
   status            RunStatus         @default(pending)
@@ -132,12 +231,16 @@ model TaskExecution {
   webhookExpected   Boolean           @default(false) @map("webhook_expected") // 终态时刻判定：这次该不该推 webhook
   notifySnapshot    Json?             @map("notify_snapshot") // 通知渲染快照（收件人/模板/webhookUrl/结果等，不含密钥明文）
   createdAt         DateTime          @default(now()) @map("created_at") @db.DateTime(6)
-  task              Task              @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  task              Task              @relation(fields: [taskId], references: [id], onDelete: Restrict)
   emailLogs         EmailLog[]
   webhookDeliveries WebhookDelivery[]
 
   @@index([taskId, startedAt])
+  @@index([taskId, status, claimExpiresAt])
+  @@index([logicalRunId, attempt])
+  @@unique([runId, attempt])
   @@index([status, startedAt])
+  @@index([status, createdAt])
   @@index([status, hardDeadlineAt])
   @@index([status, nextAttemptAt, claimExpiresAt])
   @@map("task_execution")
@@ -188,6 +291,7 @@ model ApiToken {
   createdAt  DateTime  @default(now()) @map("created_at") @db.DateTime(6)
   tenant     Tenant    @relation(fields: [tenantId], references: [id])
   tasks      Task[]
+  fieldAliases FieldAlias[]
 
   @@index([prefix])
   @@index([revokedAt])
@@ -232,4 +336,25 @@ model WorkerLease {
 
   @@index([lastHeartbeatAt])
   @@map("worker_lease")
+}
+
+/**
+ * 邮件模板字段别名（token=平台维度）：模板占位符 {label} → 上游结果字段 field，
+ * 可选 valueMap 做枚举值翻译（原始码 → 人类可读文本，如 "1"→"一次"）。
+ * 领取时冻结进执行行 notify_snapshot（快照原则：run 开始后平台改配置不影响该 run 的邮件）。
+ * (token_id, label) 唯一：同平台同占位符只允许一条；跨平台同名 label 各自独立。
+ */
+model FieldAlias {
+  id        String   @id @default(cuid())
+  tokenId   String   @map("token_id") @db.VarChar(191)
+  label     String   @db.VarChar(64) // 模板占位符名（禁 '.', '{', '}'——防路径解析/定界符歧义）
+  field     String   @db.VarChar(128) // 上游字段名或点号路径（executeRate / detail.rate）
+  valueMap  Json?    @map("value_map") // 枚举翻译 {"1":"一次","2":"每天"}；null=纯别名直取原值
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  token     ApiToken @relation(fields: [tokenId], references: [id], onDelete: Restrict)
+
+  @@unique([tokenId, label])
+  @@index([tokenId])
+  @@map("field_alias")
 }

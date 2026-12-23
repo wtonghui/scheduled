@@ -1,9 +1,9 @@
 import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { prisma } from "../../src/lib/db";
-import { registerDefaultExecutors } from "../../src/modules/execution/register";
-import { runTaskWithScheduledAt } from "../../src/modules/execution/service";
+import { registerDefaultExecutors } from "../../src/executors/register";
+import { runTaskWithScheduledAt } from "../../src/modules/attempt/service";
 import { runArchiveOnce } from "../../worker/archive";
-import { claimDueItems } from "../../worker/scheduler";
+import { claimDueItems } from "../../worker/legacy-claim";
 import { cleanupTenant, createTestTenant, createTestToken, createTestTask } from "./helpers";
 
 /**

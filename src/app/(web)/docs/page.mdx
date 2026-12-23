@@ -99,6 +99,10 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 | 管理 | <Method method="GET" /> | `/api/v1/tokens` | `tokens:manage` |
 | 管理 | <Method method="DELETE" /> | `/api/v1/tokens/:id` | `tokens:manage` |
 | 管理 | <Method method="GET" /> | `/api/v1/tokens/whoami` | 任意有效 token |
+| 别名 | <Method method="GET" /> | `/api/v1/field-aliases` | `tasks:read` |
+| 别名 | <Method method="POST" /> | `/api/v1/field-aliases` | `tasks:write` |
+| 别名 | <Method method="PUT" /> | `/api/v1/field-aliases/:id` | `tasks:write` |
+| 别名 | <Method method="DELETE" /> | `/api/v1/field-aliases/:id` | `tasks:write` |
 | 任务 | <Method method="POST" /> | `/api/v1/tasks` | `tasks:write` |
 | 任务 | <Method method="GET" /> | `/api/v1/tasks` | 匿名可读 |
 | 任务 | <Method method="GET" /> | `/api/v1/tasks/:id` | 匿名可读 |
@@ -186,7 +190,7 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 | `scheduledAt` | string | 计划触发时间 |
 | `startedAt` | string \| null | 实际开始时间 |
 | `finishedAt` | string \| null | 结束时间 |
-| `status` | string | `pending` → `running` → `succeeded` / `failed` / `timeout` / `dead` |
+| `status` | string | `pending` → `running` → 可选 `waiting_callback` → `succeeded` / `failed` / `timeout` / `dead` / `interrupted` |
 | `attempt` | number | 第几次尝试（1 起） |
 | `durationMs` | number \| null | 实际耗时（毫秒） |
 | `error` | object \| null | 失败详情（`class` = `timeout` / `http` / `error`，http 类带 `status`） |
@@ -383,6 +387,62 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 
 **失败（401）**：`{ "success": false, "error": { "code": "UNAUTHORIZED", "message": "missing x-api-token" } }`
 
+### 平台别名 · Field Aliases（自服务，写 `tasks:write` / 读 `tasks:read`）
+
+邮件模板字段别名，**token（平台）维度**：把模板占位符（中文 label）映射到上游结果字段（英文 field），可选 `valueMap` 做枚举值翻译。多个平台接入时各配各的，同 label 互不冲突。**操作对象恒为当前鉴权 token**，无需（也无法）传 token id。
+
+**为什么需要**：引擎不内置任何中文占位符（业务话术与引擎解耦）——`field` 可指向**上游 data 平铺字段**或**引擎派生键**（`statusText`/`fileDesc`/`previewTableHtml` 等，见 [§7.2 契约表](#data-models)），把模板里的 `{频率}` 映射到实际取值，且枚举码可翻译成人话（上游返回 `1`，邮件显示 `一次`）。`label` 禁含 `.`、`{`、`}`（≤64 字符）；`field` 支持点号路径（≤128 字符，如 `detail.rate`）；`valueMap` 键为原始值字符串化（`"1"`），值为显示文本。
+
+<Endpoint id="ep-alias-list" method="GET" path="/api/v1/field-aliases" name="列出当前 token 的别名" />
+
+```bash
+curl http://localhost:3000/api/v1/field-aliases \
+  -H "x-api-token: sche-sfBnRhkMFNiXVUC2Fni6xtPLVZt0T7xhgjb3sfJs2uK3cMKt"
+```
+
+**成功（200）**：别名数组（label 升序）。**失败**：`401` 无 token；`403` 缺 `tasks:read`。
+
+<Endpoint id="ep-alias-create" method="POST" path="/api/v1/field-aliases" name="创建别名" />
+
+```bash
+curl -X POST http://localhost:3000/api/v1/field-aliases \
+  -H "x-api-token: sche-sfBnRhkMFNiXVUC2Fni6xtPLVZt0T7xhgjb3sfJs2uK3cMKt" \
+  -H "Content-Type: application/json" \
+  -d '{ "label": "频率", "field": "executeRate", "valueMap": { "1": "一次", "2": "每天", "3": "每周" } }'
+```
+
+**成功（201）**：别名对象。**失败**：`409` 同 label 已存在（`CONFLICT`）；`400` label 含禁字符或超长（`VALIDATION`）。
+
+<Endpoint id="ep-alias-update" method="PUT" path="/api/v1/field-aliases/:id" name="更新别名" />
+
+`label` / `field` / `valueMap` 传任意子集；`valueMap: null` 清除翻译（回纯别名）。
+
+```bash
+curl -X PUT http://localhost:3000/api/v1/field-aliases/cmn2example0000alias000001 \
+  -H "x-api-token: sche-sfBnRhkMFNiXVUC2Fni6xtPLVZt0T7xhgjb3sfJs2uK3cMKt" \
+  -H "Content-Type: application/json" \
+  -d '{ "field": "frequency", "valueMap": { "1": "一次", "2": "每天" } }'
+```
+
+**成功（200）**：更新后的别名对象。**失败**：`404` 不存在或属于其他 token；`409` label 撞已有。
+
+<Endpoint id="ep-alias-delete" method="DELETE" path="/api/v1/field-aliases/:id" name="删除别名" />
+
+```bash
+curl -X DELETE http://localhost:3000/api/v1/field-aliases/cmn2example0000alias000001 \
+  -H "x-api-token: sche-sfBnRhkMFNiXVUC2Fni6xtPLVZt0T7xhgjb3sfJs2uK3cMKt"
+```
+
+**成功（204，无响应体）**。**失败**：`404` 不存在或属于其他 token。
+
+<Note>
+
+**冻结语义**：别名在任务被领取执行的时刻冻结，run 开始后改/删别名不影响该 run 已发出的邮件（与收件人/模板同一快照原则）。**换 key 提醒**：启动/升级 seed 会为当时 `api_token` 表中已有的全部 token 补齐标准 14 条；此后新建的 token 别名表默认为空，可执行 `npm run seed:aliases` 扫描补齐，或把旧 token 的自定义别名复制到新 token，否则占位符会原样露出（如 `{频率}`）。
+
+**自动/批量注入**：启动与升级执行 `prisma/seed.ts` 时会自动扫描 `api_token` 全表，按 `token_id` 幂等补齐标准 14 条（已存在 label 跳过，不要求也不读取明文 token）；手动全量执行：`npm run seed:aliases`。可加 `--token <明文token>` 或 `--token-id <id>` 限定单个 token；自定义清单加 `--file aliases.json`（UTF-8 数组形态，字段同 POST body，需配合 `--token` 或 `--token-id`）。Windows 下请勿用 curl 命令行内联中文（经 shell 边界会被转成 GBK 存坏，列表接口可见乱码）——用本脚本或 `--data-binary @文件`。
+
+</Note>
+
 ### 任务 · Tasks（写 `tasks:write` / 读 `tasks:read`）
 
 <Endpoint id="ep-tasks-create" method="POST" path="/api/v1/tasks" name="创建任务" />
@@ -397,6 +457,12 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 | `runAt` | string | 三选一 | 一次性时刻（ISO）；允许过去时刻但不补跑（落库即停用态 `no_future_schedule`）；跑完自动停用 |
 | `timezone` | string | 否 | IANA 时区，默认 `Asia/Shanghai`；仅 cron/runAt 有效 |
 | `retryDelayMs` | int | 否 | 重试等待基线 0–3_600_000ms；空=默认退避 |
+| `misfirePolicy` | string | 否 | 迟到策略，默认 `skip`，可选 `fire_once`、`catch_up`、`manual` |
+| `misfireGraceMs` | int | 否 | 迟到宽限 0–86,400,000 毫秒，传 null 使用 Worker 默认值 |
+| `callbackTimeoutMs` | int | 否 | HTTP 受理后等待回调 1000–604800000 毫秒，默认同步，传 null 关闭 |
+| `concurrencyLimit` | int | 否 | Run 队列内本任务的集群并发上限，1–10000，null 不限 |
+| `priority` | int | 否 | Run 队列内租户优先级，0–10，默认 0，每档相当于多等 60 秒 |
+| `businessGroup` | string | 否 | 业务分组，1–64 字符，null 清除。列表可按 business_group 筛选 |
 | `startsAt` | string | 否 | 重复调度开始时刻（允许过去，`nextRunAt` 仍从 now 起算）；与 `runAt` 互斥；`startsAt` 恰为 cron 命中点时首跑即该时刻（包含端点） |
 | `skipHolidays` | boolean | 否 | 到点遇假日是否跳过/顺延，默认 `false` |
 | `holidayPolicy` | string | 否 | `drop`（默认）/ `postpone` |
@@ -420,7 +486,23 @@ curl http://localhost:3000/api/v1/tokens/whoami \
 
 <Note>
 
-**任务执行请求签名**：配了 `TASK_CALLBACK_SIGN_SECRET` 时，http 任务请求自动附带 `X-Scheduled-Signature` / `X-Execution-Id` / `X-Trigger-Type` 三头；未配密钥则原样发出。
+**漏执行处理**　仅未入队的计划受宽限期约束。创建和 PATCH 均支持这两个选项。默认 `skip` 记录跳过，不扣次数。`fire_once` 合并补跑一次。`catch_up` 从最近 24 小时内最早的有效计划开始，按原计划顺序串行补跑，单次恢复最多 10 个且不超过剩余配额，其余合并跳过。补跑按入队数扣减配额。
+
+`manual` 会保留待决定的快照，先推进计划。使用 `GET /api/v1/tasks/{id}/misfires`（`tasks:read`）查询最早的 100 条。将记录的 `id` 作为 `runId`，向同一路径 POST（`tasks:write`），提交 `{"runId":"记录 ID","action":"run"}` 批准补跑，或用 `"skip"` 放弃。批准时扣减一次，重复决定或配额不足返回 409。
+
+**任务执行与去重**　每次 HTTP 调用都带 `X-Task-Id`（任务）、`X-Run-Id`（逻辑调度）、`X-Execution-Id`（本次尝试）和 `X-Attempt`（从 1 开始）。重试和重启恢复沿用同一个逻辑调度 ID，下一周期或独立手动执行生成新 ID。配置签名密钥时另带 `X-Scheduled-Signature` 和 `X-Trigger-Type`。Webhook 的 `runId` 和 `eventId` 语义保持不变。
+
+下游应先验证调用方身份，再以 `X-Task-Id` 和 `X-Run-Id` 组合作唯一键，在同一事务中保存处理结果和业务变更。重复调用返回已保存的结果。请求头本身不能证明身份。
+
+创建或修改任务时可传布尔值 `retryUnknownResult`，默认 `true`。下游无法去重时建议设为 `false`，超时或连接中断后进入 `interrupted` 等待核验。收到明确的 HTTP 429 或 5xx 仍按重试预算处理。入队后请求、通知及重试配置冻结，编辑只影响新调度。
+
+### 异步 HTTP 回调
+
+启用 `callbackTimeoutMs` 后，下游在 `timeoutMs` 内返回 HTTP 2xx 和 `application/json` 响应，如 `{"jobId":"external-1"}`。jobId 为 1–191 字符的非空字符串。若返回业务码 `code`，成功值应为数字 `200`。受理后进入 `waiting_callback`，释放执行槽位，服务重启后仍可回调。
+
+下游将请求头 `X-Execution-Id` 填入 `POST /api/v1/executions/{id}/callback` 的路径，使用 HTTPS 并原样传回 `X-Callback-Token` 请求头。JSON 请求体上限 256 KiB，如 `{"jobId":"external-1","status":"succeeded","result":{"count":8}}`。失败传 `"status":"failed"`，可附 `message` 说明原因。明确失败会结算并按配置通知。
+
+同一 jobId 和状态重复回调返回 200 和 `data.duplicate=true`，以第一次结算为准。409 且错误码为 `NOT_READY` 表示受理尚未落库，请稍后重试。凭据无效返回 401，jobId 或结果冲突返回 409。受理时缺少有效 jobId 或等待超期进入 `interrupted`，需人工核验。
 
 </Note>
 
@@ -462,6 +544,7 @@ curl -X POST http://localhost:3000/api/v1/tasks \
 | `q` | 关键字（匹配任务名） |
 | `mine` | `true` → 只看当前 token 租户内任务 |
 | `owner` | `token` → 只看当前 token 自己创建的任务 |
+| `business_group` | 按业务分组筛选 |
 | `system_user_id` | 按系统内用户筛选 |
 
 ```bash
@@ -681,7 +764,7 @@ curl -X POST http://localhost:3000/api/v1/tasks/<task-id>/sign-secrets/rotate \
 |------|------|
 | `page` / `pageSize` | 分页；默认 1 / 20，上限 100 |
 | `taskId` | 只看指定任务 |
-| `status` | `pending` / `running` / `succeeded` / `failed` / `timeout` / `dead` |
+| `status` | `pending` / `running` / `waiting_callback` / `succeeded` / `failed` / `timeout` / `dead` / `interrupted` |
 | `system_user_id` | 按系统内用户筛选 |
 
 ```bash
@@ -912,11 +995,49 @@ function verify(body: string, header: string | undefined): boolean {
 
 配置 `recipients` + `notifyOn` 后终态自动发邮件；投递记录查 `GET /api/v1/email-log`（可按 `runId` / `status` 过滤）。
 
-模板上下文＝内层 `data` 字段平铺＋系统/派生字段：`statusText`（成功/失败）、`failureReason`（外层 `msg` 优先）、`previewTableHtml`（预览表格前 20 行 HTML）、`previewRowsMail`、`previewNote`、`fileSizeText`、`fileDesc`，另有中文别名（`任务名称`、`执行时间`、`执行状态`、`失败原因`、`结果总数量`、`文件格式`、`预览行数`、`预览结果表格`、`文件说明`、`文件链接`、`站内链接`）。缺值替换为空串，未知占位保留原文并打 warn 日志。
+模板上下文＝**上游内层 `data` 字段平铺 + 引擎派生键（公开契约）**，不含任何内置中文占位符——中文话术由平台（token）经 [Field Aliases](#ep-alias-create) 配置，引擎只负责取值/计算/翻译（业务与引擎解耦）。
+
+**引擎派生键（field 别名可指向的目标，均为公开契约）**：
+
+| 键 | 值 |
+|------|------|
+| `taskName` | 任务名称（上游 `data.taskName` 优先，缺省兜底任务行名称） |
+| `statusText` | 执行状态：成功 / 失败（系统判定） |
+| `failureReason` | 失败原因（三层兜底：失败时外层 `msg` → 内层 `failureReason` → 执行错误） |
+| `rowCount` / `fileType` / `fileName` / `fileSize` / `fileUrl` / `viewUrl` / `executionAt` | 上游字段平铺（缺值 → 空串） |
+| `previewRowsMail` | 预览行数 = `min(previewRowCount, 20)`（封顶计算在引擎） |
+| `previewTableHtml` | 预览表格前 20 行 HTML（由 `previewFileds` / `previewContent` 解析拼接） |
+| `fileDesc` | 文件说明组合：`taskName.后缀 / xlsx / 1.80 MB`（文件名展示为 `taskName` + 原文件后缀，后缀优先取 `fileName`，其次 `fileType` / `fileUrl`；邮件附件名也使用同一文件名） |
+| `fileSizeText` | 人类可读文件大小 |
+| `nextRunAt` | 下次触发，`YYYY-MM-DD HH:mm:ss` 北京时间（一次性跑完/已停 → 空串；未到终态不写键 → 占位符保留原文） |
+| `previewNote` | 预览/总行数说明文案 |
+
+替换语义：值缺省（null）替换为空串；上下文里没有的键保留占位符原文并打 warn 日志。**平台别名**是中文占位符的唯一来源——`{频率}` 取 `field` 指向键的值，配了 `valueMap` 则翻译枚举（`1`→`一次`，未配的枚举值显示原码）；原字段键不动（写 `{frequencyType}` 看原码、写 `{频率}` 看翻译，前者兼作排查手段）。
+
+**标准别名集**（对接常规回调响应体的平台建议按此配置，模板即可用中文占位符）：
+
+```json
+[
+  { "label": "任务名称",   "field": "taskName" },
+  { "label": "执行状态",   "field": "statusText" },
+  { "label": "执行时间",   "field": "executionAt" },
+  { "label": "结果总数量", "field": "rowCount" },
+  { "label": "文件格式",   "field": "fileType" },
+  { "label": "预览行数",   "field": "previewRowsMail" },
+  { "label": "预览结果表格", "field": "previewTableHtml" },
+  { "label": "文件说明",   "field": "fileDesc" },
+  { "label": "文件链接",   "field": "fileUrl" },
+  { "label": "站内链接",   "field": "viewUrl" },
+  { "label": "失败原因",   "field": "failureReason" },
+  { "label": "下次执行时间", "field": "nextRunAt" },
+  { "label": "执行频率",   "field": "frequencyType", "valueMap": { "1": "一次", "2": "每天", "3": "每周", "4": "每月" } },
+  { "label": "文件保存期限", "field": "retentionDays" }
+]
+```
 
 失败优先用 `emailSubjectTemplateFailed` / `emailBodyTemplateFailed`（null=回退成功模板）。成败自动判定：HTTP 非 2xx 按原逻辑失败；2xx 且包体含 `code` 时仅数字 `200` 算成功，其余全失败（`msg` 作失败原因，不重试）；包体无 `code` 则成功。无模板时的默认正文仅 Run / Status / Task / Scheduled / Duration。
 
-自定义正文模板会自动美化：模板里的换行保留为换行（不再挤成一段），纯文本形态的 `{文件链接}` / `{站内链接}` 分别渲染成「下载附件」「查看详情」蓝色按钮（URL 只进链接地址；自己手写的链接不动；纯文本版保留裸链接）。推荐模板（每字段一行）：
+自定义正文模板会自动美化：模板里的换行保留为换行（不再挤成一段），正文里纯文本形式的 `{文件链接}` / `{站内链接}` URL 渲染成可点击的普通超链接（蓝色下划线，链接文字保持 URL 原文；自己手写的链接不动；纯文本版保留裸链接）。想要短文案（如「下载」）可在模板里手写 `<a href="{文件链接}">下载</a>`。推荐模板（每字段一行；中文占位符需先按上方「标准别名集」配置）：
 
 ```
 任务名称：{任务名称}

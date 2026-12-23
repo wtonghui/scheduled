@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { TaskExecutorInput } from "../../src/modules/execution/registry";
+import type { TaskExecutorInput } from "../../src/executors/registry";
 
 const { infoMock } = vi.hoisted(() => ({ infoMock: vi.fn() }));
 
@@ -12,7 +12,7 @@ vi.mock("../../src/lib/ssrf", () => ({
   checkUrlForSsrf: vi.fn(async () => ({ ok: true })),
 }));
 
-import { httpExecutor, readBodyBytesLimited } from "../../src/modules/execution/executors/http";
+import { httpExecutor, readBodyBytesLimited } from "../../src/executors/http";
 
 /**
  * HTTP 执行器单元测试（无 DB）：

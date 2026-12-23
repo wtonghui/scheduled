@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { createDispatcher } from "../../worker/dispatch";
+import { createDispatcher } from "../../worker/dispatcher";
 
 it("waits for an in-flight claim during shutdown and releases it instead of submitting", async () => {
   let resolveClaim!: (items: string[]) => void;

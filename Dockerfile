@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────
-# scheduled 生产镜像：单镜像，容器内 PM2 守护 web + worker 双进程
+# scheduled 生产镜像：PM2 管理 Web、Scheduler、Worker 和可选 Notifier
 # 多阶段构建；runtime 只装 production 依赖（pm2/prisma/tsx 在 dependencies）
 # ─────────────────────────────────────────────────────────────
 
@@ -34,7 +34,9 @@ COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=build /app/.next ./.next
 COPY --from=build /app/prisma ./prisma
 COPY --from=build /app/src ./src
+COPY --from=build /app/scheduler ./scheduler
 COPY --from=build /app/worker ./worker
+COPY --from=build /app/notifier ./notifier
 COPY --from=build /app/scripts ./scripts
 COPY ecosystem.config.cjs ./
 # 根配置文件：prisma.config（migrate 读 DB URL）、tsconfig（tsx 解析 @/ 别名）、next.config

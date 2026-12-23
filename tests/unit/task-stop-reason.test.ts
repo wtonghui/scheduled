@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveAutoStopReason } from "../../worker/scheduler";
+import { resolveAutoStopReason } from "../../scheduler/planner";
 
 /** 自动停用原因判定：纯函数，零 DB，与 claim/对账同口径（maxRuns → endsAt → 下次超窗 → 单次 → 无未来计划）。 */
 

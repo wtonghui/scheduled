@@ -1,9 +1,11 @@
 import { afterEach, expect, it } from "vitest";
 import { prisma } from "../../src/lib/db";
-import { claimDueItems, reconcileOrphanExecutions, recoverWorkerState, advanceMissedRuns } from "../../worker/scheduler";
+import { claimDueItems } from "../../worker/legacy-claim";
+import { reconcileOrphanExecutions, recoverWorkerState } from "../../scheduler/recovery";
+import { advanceMissedRuns } from "../../scheduler/misfire";
 import { runArchiveOnce, purgeArchivedRows } from "../../worker/archive";
 import { isWorkerReady } from "../../src/lib/worker-readiness";
-import { resolveInterruptedExecution } from "../../src/modules/execution/repository";
+import { resolveInterruptedExecution } from "../../src/modules/attempt/repository";
 import { runTaskNow, cancelPendingExecutions } from "../../src/modules/task/service";
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
@@ -40,10 +42,12 @@ it("preserves deadline evidence when archiving a completed execution", async () 
   const old = new Date(Date.now() - 4000 * 86400000);
   const run = await prisma.taskExecution.create({ data: {
     taskId: task.id, idempotencyKey: `archive-${task.id}`, scheduledAt: old, attempt: 1,
-    trigger: "manual", status: "succeeded", createdAt: old, hardDeadlineAt: old,
+    trigger: "manual", status: "succeeded", createdAt: old, hardDeadlineAt: old, callbackJobId: "archived-1",
   } });
   await runArchiveOnce();
-  const rows = await prisma.$queryRawUnsafe<Array<{ hardDeadlineAt: Date | null }>>("SELECT hard_deadline_at AS hardDeadlineAt FROM task_execution_archive WHERE id = ?", run.id);
+  const rows = await prisma.$queryRaw<Array<{ hardDeadlineAt: Date | null; jobId: string | null }>>`
+    SELECT hard_deadline_at AS hardDeadlineAt, callback_job_id AS jobId FROM task_execution_archive WHERE id=${run.id}`;
+  expect(rows[0]?.jobId).toBe("archived-1");
   expect(rows[0]?.hardDeadlineAt).toEqual(old);
   await prisma.$executeRawUnsafe("DELETE FROM task_execution_archive WHERE id = ?", run.id);
 });

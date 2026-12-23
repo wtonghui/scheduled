@@ -4,6 +4,11 @@ import { prisma } from "@/lib/db";
 import { AppError } from "@/lib/errors";
 import { adjustForHolidays, isHolidayConfigured, type HolidayPolicy } from "@/lib/holiday";
 import { logger } from "@/lib/logger";
+import { downstreamHost, freezeExecution, restoreExecution } from "@/modules/run/snapshot";
+import { syncDefaultSchedules } from "@/modules/schedule/repository";
+import { recordAction, readVersion } from "@/modules/audit/service";
+import { loadFieldAliasesForTokens } from "@/modules/field-alias/service";
+import { buildNotifyConfigSnapshot } from "@/modules/notification/service";
 import { checkUrlForSsrf } from "@/lib/ssrf";
 import type { Prisma } from "@prisma/client";
 import {
@@ -14,7 +19,6 @@ import {
   validatePayloadForType,
 } from "./dto";
 import {
-  deleteTaskByTenant,
   getTaskById,
   getTaskByTenant,
   listAllTasks,
@@ -60,7 +64,14 @@ type TaskRow = Prisma.TaskGetPayload<{
     disabledAt: true;
     disabledBy: true;
     maxAttempts: true;
+    retryUnknownResult: true;
+    misfirePolicy: true;
+    misfireGraceMs: true;
+    priority: true;
+    concurrencyLimit: true;
+    businessGroup: true;
     timeoutMs: true;
+    callbackTimeoutMs: true;
     recipients: true;
     notifyOn: true;
     version: true;
@@ -109,7 +120,14 @@ export interface TaskView {
   /** 停用人：手动=操作 tokenId，自动=worker 实例 id；启用中为 null */
   disabledBy: string | null;
   maxAttempts: number;
+  retryUnknownResult: boolean;
+  misfirePolicy: string;
+  misfireGraceMs: number | null;
+  priority: number;
+  concurrencyLimit: number | null;
+  businessGroup: string | null;
   timeoutMs: number;
+  callbackTimeoutMs: number | null;
   recipients: string[];
   notifyOn: string[];
   webhookUrl: string | null;
@@ -445,7 +463,14 @@ function toView(row: TaskRow, upcoming: UpcomingInfo | null = null): TaskView {
     disabledAt: row.disabledAt ?? null,
     disabledBy: row.disabledBy ?? null,
     maxAttempts: row.maxAttempts,
+    retryUnknownResult: row.retryUnknownResult,
+    misfirePolicy: row.misfirePolicy,
+    misfireGraceMs: row.misfireGraceMs,
+    priority: row.priority,
+    concurrencyLimit: row.concurrencyLimit,
+    businessGroup: row.businessGroup,
     timeoutMs: row.timeoutMs,
+    callbackTimeoutMs: row.callbackTimeoutMs,
     recipients: row.recipients as string[],
     notifyOn: row.notifyOn as string[],
     webhookUrl: row.webhookUrl,
@@ -475,6 +500,7 @@ function toViewAll(row: TaskRow & { tenantId: string }, viewerTenantId: string |
 }
 
 export interface TaskListQuery {
+  businessGroup?: string;
   page?: number;
   pageSize?: number;
   enabled?: boolean;
@@ -497,6 +523,7 @@ export async function list(tenantId: string, query: TaskListQuery) {
     q: query.q,
     ownerTokenId: query.ownerTokenId,
     systemUserId: query.systemUserId,
+    businessGroup: query.businessGroup,
   });
   return {
     data: rows.map((row) => toView(row)),
@@ -513,6 +540,7 @@ export async function listAll(viewerTenantId: string | null, query: TaskListQuer
   const page = Math.max(1, query.page ?? 1);
   const pageSize = Math.min(100, Math.max(1, query.pageSize ?? 20));
   const { rows, total } = await listAllTasks({
+    businessGroup: query.businessGroup,
     page,
     pageSize,
     enabled: query.enabled,
@@ -619,7 +647,9 @@ export async function create(
     nextRunAt = null;
   }
 
+  if (data.callbackTimeoutMs && data.taskType !== "http") throw new AppError(400, "VALIDATION", "仅 HTTP 任务可等待回调");
   const row = await repoCreate(tenantId, ownerTokenId, {
+    callbackTimeoutMs: data.callbackTimeoutMs ?? null,
     name: data.name,
     cron: data.cron ?? null,
     scheduleIntervalSeconds: data.scheduleIntervalSeconds ?? null,
@@ -645,6 +675,12 @@ export async function create(
         }
       : {}),
     maxAttempts: data.maxAttempts,
+    retryUnknownResult: data.retryUnknownResult,
+    misfirePolicy: data.misfirePolicy,
+    misfireGraceMs: data.misfireGraceMs ?? null,
+    priority: data.priority ?? 0,
+    concurrencyLimit: data.concurrencyLimit ?? null,
+    businessGroup: data.businessGroup ?? null,
     timeoutMs: data.timeoutMs,
     recipients: data.recipients as Prisma.InputJsonValue,
     notifyOn: data.notifyOn as Prisma.InputJsonValue,
@@ -670,7 +706,7 @@ export async function update(
   tenantId: string,
   id: string,
   input: unknown,
-  opts: { actorTokenId?: string } = {},
+  opts: { actorTokenId?: string; rollbackFrom?: number } = {},
 ): Promise<TaskView> {
   const parsed = UpdateTaskSchema.safeParse(input);
   if (!parsed.success) {
@@ -684,6 +720,7 @@ export async function update(
   const data = parsed.data;
 
   const existing = await getTaskByTenant(tenantId, id);
+  if (opts.rollbackFrom && !data.skipHolidays) data.holidayPolicy = "drop";
   if (!existing) {
     throw new AppError(404, "NOT_FOUND", "task not found");
   }
@@ -704,6 +741,7 @@ export async function update(
     data.endsAt !== undefined ? (data.endsAt ? new Date(data.endsAt) : null) : existing.endsAt;
 
   const effectiveType = (data.taskType ?? existing.taskType) as "http" | "noop";
+  if (data.callbackTimeoutMs && effectiveType !== "http") throw new AppError(400, "VALIDATION", "仅 HTTP 任务可等待回调");
 
   // payload / taskType 变更 → 重新拆分加密
   let payloadUpdate: Prisma.TaskUpdateInput["payload"] | undefined;
@@ -1024,7 +1062,15 @@ export async function update(
       //（kindSwitched 蕴含 policyTouched：切换必带调度 key）
       ...(kindSwitched ? { consumedRuns: 0 } : {}),
       ...(data.maxAttempts !== undefined && { maxAttempts: data.maxAttempts }),
+      ...(data.retryUnknownResult !== undefined && { retryUnknownResult: data.retryUnknownResult }),
+      ...(data.misfirePolicy !== undefined && { misfirePolicy: data.misfirePolicy }),
+      ...(data.misfireGraceMs !== undefined && { misfireGraceMs: data.misfireGraceMs }),
+      ...(data.priority !== undefined && { priority: data.priority }),
+      ...(data.concurrencyLimit !== undefined && { concurrencyLimit: data.concurrencyLimit }),
+      ...(data.businessGroup !== undefined && { businessGroup: data.businessGroup }),
       ...(data.timeoutMs !== undefined && { timeoutMs: data.timeoutMs }),
+      ...(data.callbackTimeoutMs !== undefined || effectiveType !== "http"
+        ? { callbackTimeoutMs: data.callbackTimeoutMs ?? null } : {}),
       ...(data.recipients !== undefined && {
         recipients: data.recipients as Prisma.InputJsonValue,
       }),
@@ -1060,6 +1106,8 @@ export async function update(
         ? "resume"
         : data.enabled === false && existing.enabled ? "pause" : "update",
       actorId: opts.actorTokenId ?? null,
+      rollbackFrom: opts.rollbackFrom,
+      reset: resettingQuota,
     },
   );
   if (!row) {
@@ -1093,7 +1141,13 @@ export async function update(
   return { ...toView(row), upcoming: await safeUpcomingForRow(row) };
 }
 
-export async function remove(tenantId: string, id: string): Promise<void> {
+export async function rollback(tenantId: string, id: string, version: number, target: number, actorTokenId: string) {
+  if (target >= version) throw new AppError(409, "CONFLICT", "只能回滚到更早的版本");
+  const config = await readVersion(tenantId, id, target);
+  return update(tenantId, id, { ...config, version }, { actorTokenId, rollbackFrom: target });
+}
+
+export async function remove(tenantId: string, id: string, actorId: string | null = null): Promise<void> {
   // 硬删除（v1）：同一事务内先清 outbox/执行，避免 FK（run_id→execution、task_id）冲突；
   // 归档表无 FK，顺手按 taskId 清掉（webhook 归档有 taskId 列，无需 join）。
   const result = await prisma.$transaction(async (tx) => {
@@ -1111,12 +1165,13 @@ export async function remove(tenantId: string, id: string): Promise<void> {
     // rows. Works with or without a physical task_execution -> task FK.
     await tx.$queryRawUnsafe("SELECT id FROM task_execution WHERE task_id = ? FOR UPDATE", id);
     // 在飞守卫：有效租约（定时在跑）或 running 执行行（带外 manual 无租约）→ 409，先停后删
-    const [live, flying] = await Promise.all([
+    const [live, flying, queued] = await Promise.all([
       tx.task.findFirst({ where: { id, tenantId }, select: { claimedUntil: true } }),
-      tx.taskExecution.findFirst({ where: { taskId: id, status: "running" }, select: { id: true } }),
+      tx.taskExecution.findFirst({ where: { taskId: id, status: { in: ["pending", "running", "waiting_callback"] } }, select: { id: true } }),
+      tx.taskRun.findFirst({ where: { taskId: id, finishedAt: null }, select: { id: true } }),
     ]);
-    if ((live?.claimedUntil && live.claimedUntil.getTime() > Date.now()) || flying) {
-      throw new AppError(409, "CONFLICT", "task is running; try again after it finishes");
+    if ((live?.claimedUntil && live.claimedUntil.getTime() > Date.now()) || flying || queued) {
+      throw new AppError(409, "CONFLICT", "task has pending or running executions; cancel pending work or wait for completion");
     }
     const executions = await tx.taskExecution.findMany({
       where: { taskId: id },
@@ -1131,6 +1186,10 @@ export async function remove(tenantId: string, id: string): Promise<void> {
     await tx.$executeRawUnsafe(`DELETE FROM webhook_delivery_archive WHERE task_id = ?`, id);
     await tx.$executeRawUnsafe(`DELETE FROM task_execution_archive WHERE task_id = ?`, id);
     await tx.taskExecution.deleteMany({ where: { taskId: id } });
+    await tx.taskRun.deleteMany({ where: { taskId: id, tenantId } });
+    await tx.taskSchedule.deleteMany({ where: { taskId: id, tenantId } });
+    await recordAction(tx, tenantId, id, actorId, "delete");
+    await tx.taskAudit.updateMany({ where: { tenantId, taskId: id }, data: { snapshot: null } });
     return tx.task.deleteMany({ where: { id, tenantId } });
   });
   if (result.count === 0) {
@@ -1149,20 +1208,32 @@ export async function cancelPendingExecutions(tenantId: string, taskId: string):
     );
     if (!locked.length) throw new AppError(404, "NOT_FOUND", "task not found");
     await tx.$queryRawUnsafe("SELECT id FROM task_execution WHERE task_id = ? AND status = 'pending' FOR UPDATE", taskId);
-    const refund = await tx.taskExecution.count({ where: {
-      taskId, status: "pending", attempt: 1, trigger: { in: ["scheduled", "queued"] },
+    let refund = await tx.taskExecution.count({ where: {
+      taskId, status: "pending", attempt: 1, trigger: { not: "manual" },
     } });
+    const waiting = { taskId, tenantId, status: { in: ["ready", "retry_wait"] } };
+    refund += await tx.taskRun.count({ where: { ...waiting, trigger: { not: "manual" }, attempt: 1 } });
+    const waitingRuns = await tx.taskRun.updateMany({ where: waiting, data: { status: "skipped", finishedAt: new Date() } });
+    const pending = await tx.taskExecution.findMany({
+      where: { taskId, status: "pending", runId: { not: null } }, select: { runId: true },
+    });
+    const claimed = await tx.taskRun.updateMany({
+      where: { taskId, tenantId, status: "running", id: { in: pending.map((e) => e.runId!) } },
+      data: { status: "skipped", finishedAt: new Date(), claimToken: null },
+    });
     const changed = await tx.taskExecution.updateMany({ where: { taskId, status: "pending" }, data: {
       status: "skipped", finishedAt: new Date(), claimToken: null, claimExpiresAt: null,
       error: { class: "cancelled", message: "pending execution cancelled by operator" },
     } });
     if (refund) await tx.task.update({ where: { id: taskId }, data: { consumedRuns: { decrement: refund } } });
-    return changed.count;
+    if (refund) await syncDefaultSchedules(tx, [taskId]);
+    return changed.count + waitingRuns.count + claimed.count - pending.length;
   });
 }
 
 /** run-now：创建一次 manual 执行（绕过调度立即入队）。 */
-export async function runTaskNow(tenantId: string, taskId: string) {
+export async function runTaskNow(tenantId: string, taskId: string,
+  replay?: { executionId: string; mode: "original" | "latest" }, actor: string | null = null) {
   return prisma.$transaction(async (tx) => {
   // Serialize read-and-create with other manual clicks and the delete guard.
   const locked = await tx.$queryRawUnsafe<Array<{ id: string }>>(
@@ -1173,12 +1244,42 @@ export async function runTaskNow(tenantId: string, taskId: string) {
   }
   // 去重：已有 pending（还没开跑，重复点单毫无意义）→ 直接复用，不限龄；
   // 已在跑且是 N 秒内建的（双击/重试）→ 复用；跑了很久的在途 + 新点击 → 视为刻意并跑，建新行。
-  const recent = await tx.taskExecution.findFirst({
+  let original: Uint8Array | null = null;
+  const replayKey = replay && "replay:" + replay.executionId;
+  if (replay) {
+    const source = await tx.taskExecution.findFirst({
+      where: { id: replay.executionId, taskId },
+      select: { status: true, trigger: true, runId: true, logicalRunId: true, attempt: true, executionSnapshot: true },
+    });
+    if (!source) throw new AppError(404, "NOT_FOUND", "找不到原执行");
+    const missed = source.status === "skipped" && source.trigger === "missed";
+    if (!missed && !["failed","dead","timeout"].includes(source.status)) {
+      throw new AppError(409, "CONFLICT", "仅可重跑已确认失败或漏执行的记录");
+    }
+    const run = source.runId && await tx.taskRun.findFirst({
+      where: { id: source.runId, tenantId, taskId }, select: { status: true },
+    });
+    if ((source.runId && (!run || !["failed","dead","timeout"].includes(run.status))) ||
+        await tx.taskExecution.findFirst({ where: {
+          taskId, logicalRunId: source.logicalRunId ?? replay.executionId, attempt: { gt: source.attempt },
+        }, select: { id: true } })) {
+      throw new AppError(409, "CONFLICT", "仅可重跑已结束的最后一次尝试");
+    }
+    if (replay.mode === "original") {
+      if (!source.executionSnapshot) throw new AppError(409, "CONFLICT", "原配置快照不可用");
+      original = source.executionSnapshot;
+    }
+    if (await tx.taskExecution.findUnique({ where: { idempotencyKey: replayKey }, select: { id: true } })) {
+      throw new AppError(409, "CONFLICT", "该执行已提交重跑，请查看新的执行记录");
+    }
+  }
+  const recent = !replay && await tx.taskExecution.findFirst({
     where: {
       taskId,
       trigger: "manual",
       OR: [
         { status: "pending" },
+        { status: "waiting_callback" },
         { status: "running", createdAt: { gt: new Date(Date.now() - RUN_NOW_DEDUP_MS) } },
       ],
     },
@@ -1191,8 +1292,41 @@ export async function runTaskNow(tenantId: string, taskId: string) {
     );
     return recent;
   }
-  const now = new Date();
-  const idempotencyKey = `${taskId}:${now.toISOString()}`;
+  const [clock] = await tx.$queryRaw<{ now: Date; queued: number }[]>`
+    SELECT NOW(3) AS now, run_queue_enabled AS queued FROM tenant WHERE id=${tenantId}`;
+  if (!clock) throw new AppError(404, "NOT_FOUND", "tenant not found");
+  const now = clock.now;
+  const idempotencyKey = replayKey ?? `${taskId}:${now.toISOString()}`;
+  const retry = !replay && await tx.taskRun.findFirst({
+    where: { taskId, trigger: "manual", status: "retry_wait" }, select: { id: true },
+  });
+  if (retry) {
+    const previous = await tx.taskExecution.findFirst({ where: { runId: retry.id }, orderBy: { attempt: "desc" } });
+    if (previous) return { ...previous, status: "pending" as const };
+  }
+  const task = await tx.task.findUniqueOrThrow({ where: { id: taskId } });
+  const aliases = await loadFieldAliasesForTokens([task.ownerTokenId], tx);
+  const definition = original ? restoreExecution(original, taskId, tenantId) : {
+    id: task.id, version: task.version, tenantId, taskName: task.name, taskType: task.taskType,
+    payload: task.payload as Record<string, unknown>, payloadSecrets: task.payloadSecrets,
+    timeoutMs: task.timeoutMs, maxAttempts: task.maxAttempts, retryDelayMs: task.retryDelayMs,
+    callbackTimeoutMs: task.callbackTimeoutMs,
+    retryUnknownResult: task.retryUnknownResult,
+    recipients: task.recipients as string[], notifyOn: task.notifyOn as string[],
+    webhookUrl: task.webhookUrl, webhookSecret: task.webhookSecret, execSignSecret: task.execSignSecret,
+    systemUserId: task.systemUserId, fieldAliases: aliases.get(task.ownerTokenId) ?? [],
+    emailSubjectTemplate: task.emailSubjectTemplate, emailBodyTemplate: task.emailBodyTemplate,
+    emailSubjectTemplateFailed: task.emailSubjectTemplateFailed, emailBodyTemplateFailed: task.emailBodyTemplateFailed,
+    emailAttachmentUrlTemplate: task.emailAttachmentUrlTemplate,
+  };
+  const executionSnapshot = freezeExecution(definition);
+  const run = clock.queued ? await tx.taskRun.create({
+    data: {
+      tenantId, taskId, runKey: idempotencyKey + ":manual", trigger: "manual",
+      scheduledAt: now, nextAttemptAt: now, executionSnapshot, downstreamHost: downstreamHost(definition),
+    },
+    select: { id: true },
+  }) : null;
   try {
     const execution = await tx.taskExecution.create({
       data: {
@@ -1202,12 +1336,18 @@ export async function runTaskNow(tenantId: string, taskId: string) {
         attempt: 1,
         trigger: "manual",
         status: "pending",
+        systemUserId: definition.systemUserId,
+        executionSnapshot,
+        runId: run?.id,
+        logicalRunId: run?.id,
+        notifySnapshot: buildNotifyConfigSnapshot(definition) as unknown as Prisma.InputJsonValue,
       },
     });
+    await recordAction(tx, tenantId, taskId, actor, replay ? "replay_" + replay.mode : "manual", execution.id);
     return execution;
   } catch (error) {
     // 同一毫秒重复触发 → 幂等返回既有执行
-    if ((error as { code?: string }).code === "P2002") {
+    if (!run && (error as { code?: string }).code === "P2002") {
       const existing = await tx.taskExecution.findUnique({
         where: { idempotencyKey },
       });
@@ -1266,7 +1406,7 @@ export async function rotateSignSecret(
   }
   const secret = generateWebhookSecret();
   const encrypted = new Uint8Array(encryptSecret(secret));
-  await prisma.task.updateMany({ where: { id, tenantId }, data: { execSignSecret: encrypted } });
+  await updateTaskWithVersion(tenantId, id, { execSignSecret: encrypted }, existing.version);
   logger.warn({ task_id: id, key }, "sign secret rotated");
   return { taskId: id, key, secret };
 }

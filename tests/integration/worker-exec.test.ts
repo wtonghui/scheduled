@@ -2,16 +2,14 @@ import http from "node:http";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { config } from "../../src/lib/config";
 import { prisma } from "../../src/lib/db";
-import { registerDefaultExecutors } from "../../src/modules/execution/register";
-import { runTaskWithScheduledAt } from "../../src/modules/execution/service";
+import { registerDefaultExecutors } from "../../src/executors/register";
+import { runTaskWithScheduledAt } from "../../src/modules/attempt/service";
 import { verifyWebhook } from "../../src/modules/webhook/signature";
 import { createRunner } from "../../worker/runner";
-import {
-  advanceMissedRuns,
-  claimDueTasks,
-  reconcileOrphanExecutions,
-  renewTaskLeases,
-} from "../../worker/scheduler";
+import { advanceMissedRuns } from "../../scheduler/misfire";
+import { claimDueItems } from "../../worker/legacy-claim";
+import { reconcileOrphanExecutions } from "../../scheduler/recovery";
+import { renewTaskLeases } from "../../worker/lease";
 import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from "./helpers";
 
 /**
@@ -21,6 +19,7 @@ import { cleanupTenant, createTestTask, createTestTenant, createTestToken } from
 
 let server: http.Server;
 let baseUrl: string;
+const processed = new Set<string>();
 const requests: Array<{ url: string; headers: http.IncomingHttpHeaders; body: string }> = [];
 
 function startServer(): Promise<string> {
@@ -32,6 +31,17 @@ function startServer(): Promise<string> {
       });
       req.on("end", () => {
         requests.push({ url: req.url ?? "", headers: req.headers, body: rawBody });
+        if (req.url === "/lost") {
+          const key = String(req.headers["x-run-id"]);
+          if (!processed.has(key)) {
+            processed.add(key);
+            res.destroy();
+            return;
+          }
+          res.writeHead(200);
+          res.end("already processed");
+          return;
+        }
         if (req.url?.startsWith("/ok")) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
@@ -83,6 +93,7 @@ describe("worker execution", () => {
   });
 
   afterEach(() => {
+    processed.clear();
     requests.length = 0;
     vi.restoreAllMocks();
   });
@@ -105,7 +116,7 @@ describe("worker execution", () => {
       timeoutMs: 1000,
       // 0 = 不重试（新语义：maxAttempts 为初试之外的重试次数�?
       maxAttempts: 0,
-      tenantId: "test-tenant",
+      tenantId,
       taskName: "test-task",
       recipients: [],
       notifyOn: [],
@@ -208,10 +219,10 @@ describe("worker execution", () => {
       nextRunAt: new Date(Date.now() - 5_000),
     });
     // batch 放大：共享测试库可能有其他租户遗留的到期任务，LIMIT 10 会把新鲜任务挤出候选集
-    const first = await claimDueTasks("worker-a", 60, 100, true);
+    const first = await claimDueItems("worker-a", 60, 100, true);
     expect(first.some((c) => c.task.id === task.id)).toBe(true);
 
-    const second = await claimDueTasks("worker-b", 60, 100, true);
+    const second = await claimDueItems("worker-b", 60, 100, true);
     expect(second.some((c) => c.task.id === task.id)).toBe(false);
 
     const row = await prisma.task.findUnique({ where: { id: task.id } });
@@ -226,10 +237,10 @@ describe("worker execution", () => {
     const task = await createTestTask(tenantId, {
       nextRunAt: new Date(Date.now() - 5_000),
     });
-    const first = await claimDueTasks("worker-b", 60, 100, false);
+    const first = await claimDueItems("worker-b", 60, 100, false);
     expect(first.some((c) => c.task.id === task.id)).toBe(true);
 
-    const second = await claimDueTasks("worker-a", 60, 100, false);
+    const second = await claimDueItems("worker-a", 60, 100, false);
     expect(second.some((c) => c.task.id === task.id)).toBe(false);
 
     const row = await prisma.task.findUnique({ where: { id: task.id } });
@@ -243,8 +254,8 @@ describe("worker execution", () => {
       nextRunAt: new Date(Date.now() - 5_000),
     });
     const [a, b] = await Promise.all([
-      claimDueTasks("worker-x", 60, 10),
-      claimDueTasks("worker-y", 60, 10),
+      claimDueItems("worker-x", 60, 10),
+      claimDueItems("worker-y", 60, 10),
     ]);
     const hits =
       a.filter((c) => c.task.id === task.id).length + b.filter((c) => c.task.id === task.id).length;
@@ -271,7 +282,7 @@ describe("worker execution", () => {
       },
     });
     await prisma.task.update({ where: { id: task.id }, data: { consumedRuns: 1 } });
-    const items = await claimDueTasks("worker-q", 60, 10);
+    const items = await claimDueItems("worker-q", 60, 10);
     expect(items.some((c) => c.task.id === task.id)).toBe(false);
     const row = await prisma.task.findUnique({ where: { id: task.id } });
     expect(row?.enabled).toBe(false);
@@ -296,6 +307,7 @@ describe("worker execution", () => {
 
   it("overlapping runs are allowed (same task twice concurrently)", async () => {
     const def = (id: string) => ({
+      ...taskFor(id, {}),
       id,
       taskType: "noop" as const,
       payload: {},
@@ -403,10 +415,11 @@ describe("worker execution", () => {
 
   it("renews lease for long-running tasks so another instance cannot re-claim", async () => {
     const task = await createTestTask(tenantId, { nextRunAt: new Date(Date.now() - 5000) });
-    const claimed = await claimDueTasks("wk-lease", 1, 10, true);
+    const claimed = await claimDueItems("wk-lease", 1, 10, true);
     expect(claimed.some((c) => c.task.id === task.id)).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 1100)); // 1s 租约已过�?
-    const renewed = await renewTaskLeases([task.id], "wk-lease", 60);
+    const token = claimed.find((c) => c.task.id === task.id)!.claimToken!;
+    const renewed = await renewTaskLeases(new Map([[token, task.id]]), "wk-lease", 60);
     expect(renewed).toBe(1);
     const row = await prisma.task.findUnique({ where: { id: task.id } });
     expect(row?.claimedUntil?.getTime() ?? 0).toBeGreaterThan(Date.now());
@@ -426,7 +439,7 @@ describe("worker execution", () => {
     });
     // 回拨 created_at 越过补跑宽限期（模拟�?worker 遗留�?pending�?
     await prisma.$executeRaw`UPDATE task_execution SET created_at = DATE_SUB(NOW(), INTERVAL 60 SECOND) WHERE id = ${exec.id}`;
-    const claimed = await claimDueTasks("wk-bu", 60, 10, true);
+    const claimed = await claimDueItems("wk-bu", 60, 10, true);
     const hit = claimed.find((c) => c.kind === "manual" && c.executionId === exec.id);
     expect(hit).toBeDefined();
   });
@@ -530,6 +543,32 @@ describe("worker execution", () => {
     expect(headers["x-trigger-type"]).toBe("2");
     expect(headers["x-execution-id"]).toBe(outcome.executionId);
     expect(headers["x-execution-id"]).not.toBe("fake");
+  });
+
+  it("deduplicates lost responses by logical run across attempts", async () => {
+    const task = await createTestTask(tenantId);
+    const definition = taskFor(task.id, {
+      url: baseUrl + "/lost", method: "POST", headers: { "x-run-id": "fake", "x-attempt": "9" },
+    }, { maxAttempts: 1, retryDelayMs: 0 });
+    for (let n = 0; n < 2; n++) {
+      expect((await runTaskWithScheduledAt(definition, new Date(), "scheduled")).status).toBe("succeeded");
+    }
+    expect(processed.size).toBe(2);
+    expect(requests).toHaveLength(4);
+    const headers = requests.map((r) => r.headers);
+    expect(headers.map((h) => h["x-attempt"])).toEqual(["1", "2", "1", "2"]);
+    expect(headers.every((h) => h["x-task-id"] === task.id)).toBe(true);
+    expect(headers[0]!["x-run-id"]).toBe(headers[1]!["x-run-id"]);
+    expect(headers[0]!["x-run-id"]).not.toBe(headers[2]!["x-run-id"]);
+    expect(new Set(headers.map((h) => h["x-execution-id"])).size).toBe(4);
+  });
+
+  it("requires verification on lost responses when unknown retries are disabled", async () => {
+    const task = await createTestTask(tenantId);
+    const result = await runTaskWithScheduledAt(taskFor(task.id, { url: baseUrl + "/lost" },
+      { maxAttempts: 2, retryUnknownResult: false }), new Date(), "scheduled");
+    expect(result.status).toBe("interrupted");
+    expect(requests).toHaveLength(1);
   });
 
   it("retry attempt signs trigger 3", async () => {

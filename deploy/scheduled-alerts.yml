@@ -1,6 +1,36 @@
 groups:
   - name: scheduled-reliability
     rules:
+      - record: scheduled:start_lag_p95_seconds
+        expr: histogram_quantile(0.95, sum by (le, phase) (rate(scheduled_start_lag_seconds_bucket[5m])))
+      - record: scheduled:start_lag_p99_seconds
+        expr: histogram_quantile(0.99, sum by (le, phase) (rate(scheduled_start_lag_seconds_bucket[5m])))
+      - record: scheduled:retry_ratio
+        expr: (sum(rate(scheduled_attempts_started_total{kind="retry"}[5m])) or vector(0)) / clamp_min(sum(rate(scheduled_attempts_started_total[5m])), 0.000001)
+      - alert: ScheduledWorkerSaturated
+        expr: scheduled_worker_slot_ratio >= 1
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Worker 所有执行槽位已持续占满 5 分钟" }
+      - alert: ScheduledQueueBacklog
+        expr: max by (queue) (scheduled_oldest_ready_seconds) > 30
+        for: 2m
+        labels: { severity: warning }
+        annotations: { summary: "最老到期任务持续等待超过 30 秒" }
+      - alert: ScheduledMisfire
+        expr: max(scheduled_misfires_5m) > 0
+        labels: { severity: warning }
+        annotations: { summary: "最近五分钟存在漏执行或补跑，请核对任务执行记录" }
+      - alert: ScheduledVerificationPending
+        expr: max(scheduled_verification_pending) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "存在等待人工核验的执行结果或漏执行计划" }
+      - alert: ScheduledNotifierUnavailable
+        expr: up{job="scheduled-notifier"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "独立通知进程指标端点不可用" }
       - alert: ScheduledWorkerUnavailable
         expr: up{job="scheduled-worker"} == 0
         for: 1m

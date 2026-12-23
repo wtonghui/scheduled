@@ -1,7 +1,8 @@
 import { type Pool, createPool } from "../src/lib/concurrency";
 import { logger } from "../src/lib/logger";
-import { runTaskWithScheduledAt } from "../src/modules/execution/service";
-import type { ClaimItem } from "./scheduler";
+import { runTaskWithScheduledAt } from "../src/modules/attempt/service";
+import type { ClaimItem } from "../src/modules/run/claim";
+import { releaseTaskLease } from "./lease";
 
 /**
  * 有界异步并发运行器（research.md §3 / FR-004）：
@@ -20,6 +21,7 @@ export interface Runner {
   readonly freeSlots: number;
   /** 当前执行中任务的 task.id 集合（租约续期用；引用计数，同 task 多执行时幸存者不断续）。 */
   readonly runningTaskIds: ReadonlySet<string>;
+  readonly runningClaims: ReadonlyMap<string, string>;
   /** 当前执行中执行行的 id 集合（心跳名单用；提交即入列、跑完即移除）。 */
   readonly claimedExecutionIds: ReadonlySet<string>;
   /** 把一批任务提交进并发池，立即返回（不等待完成）。 */
@@ -29,6 +31,7 @@ export interface Runner {
 }
 
 export interface RunnerOptions {
+  onAvailable?: () => void;
   /** 进程级中止信号：触发时所有在途执行被 abort（shutdown 超时强杀）。 */
   abortSignal?: AbortSignal;
 }
@@ -43,6 +46,7 @@ export function createRunner(maxConcurrency: number, options: RunnerOptions = {}
   // 引用计数：同 task 并发多执行（run 策略/queued+scheduled 同轮）时，先完成的不得注销幸存者；
   // 计数到 0 才真正移出续租集合。对外仍暴露 Set 视图（调用方只读）。
   const runningTaskCounts = new Map<string, number>();
+  const runningClaims = new Map<string, string>();
   const claimedExecutionIds = new Set<string>();
   const { abortSignal } = options;
 
@@ -72,28 +76,28 @@ export function createRunner(maxConcurrency: number, options: RunnerOptions = {}
     get runningTaskIds() {
       return new Set(runningTaskCounts.keys());
     },
+    get runningClaims() {
+      return new Map(runningClaims);
+    },
     get claimedExecutionIds() {
       return claimedExecutionIds;
     },
     submit(items: ClaimItem[]): void {
       const tracked: Promise<unknown>[] = [];
       for (const item of items) {
-        const p =
-          item.kind === "manual"
-            ? pool.run(() =>
-                runTaskWithScheduledAt(item.task, item.scheduledAt, item.trigger === "manual" ? "manual" : "scheduled", {
-                  executionId: item.executionId,
-                  claimToken: item.claimToken,
-                  externalSignal: abortSignal,
-                }),
-              )
-            : pool.run(() =>
-                runTaskWithScheduledAt(item.task, item.scheduledAt, "scheduled", {
-                  executionId: item.executionId,
-                  claimToken: item.claimToken,
-                  externalSignal: abortSignal,
-                }),
-              );
+        const queuedRun = item.kind === "manual" && !!item.runId;
+        const manual = item.kind === "manual" && item.trigger === "manual";
+        const token = manual ? undefined : item.claimToken;
+        if (item.claimToken && (queuedRun || !manual)) runningClaims.set(item.claimToken, item.task.id);
+        const p = pool.run(async () => {
+          const outcome = await runTaskWithScheduledAt(
+            item.task, item.scheduledAt, manual ? "manual" : "scheduled",
+            { executionId: item.executionId, claimToken: item.claimToken, externalSignal: abortSignal,
+              enqueuedAt: item.kind === "manual" ? item.enqueuedAt : undefined },
+          );
+          if (token && !queuedRun) await releaseTaskLease(item.task.id, token);
+          return outcome;
+        });
         tracked.push(p);
         if (item.kind === "manual") {
           // 存活名单：所有经本 worker 认领的执行行（对账豁免用）
@@ -118,6 +122,8 @@ export function createRunner(maxConcurrency: number, options: RunnerOptions = {}
           })
           .finally(() => {
             inFlight.delete(p);
+            if (item.claimToken) runningClaims.delete(item.claimToken);
+            options.onAvailable?.();
             if (item.kind === "manual") {
               claimedExecutionIds.delete(item.executionId);
               if (item.trigger !== "manual") {

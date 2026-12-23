@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vitest";
+import type { FieldAliasEntry } from "../../src/modules/field-alias/dto";
 import { renderTaskEmail } from "../../src/modules/notification/service";
+
+/**
+ * 标准别名集（映射到引擎派生键/平铺键）：内置中文占位符已删除，中文话术由
+ * 平台（token）配置——本文件模拟"平台已配置标准集"后的完整功能验收。
+ */
+const STANDARD_ALIASES: FieldAliasEntry[] = [
+  { label: "任务名称", field: "taskName", valueMap: null },
+  { label: "执行状态", field: "statusText", valueMap: null },
+  { label: "执行时间", field: "executionAt", valueMap: null },
+  { label: "结果总数量", field: "rowCount", valueMap: null },
+  { label: "文件格式", field: "fileType", valueMap: null },
+  { label: "预览行数", field: "previewRowsMail", valueMap: null },
+  { label: "预览结果表格", field: "previewTableHtml", valueMap: null },
+  { label: "文件说明", field: "fileDesc", valueMap: null },
+  { label: "文件链接", field: "fileUrl", valueMap: null },
+  { label: "站内链接", field: "viewUrl", valueMap: null },
+  { label: "失败原因", field: "failureReason", valueMap: null },
+];
 
 /** 用户实际场景：响应体 {code, msg, data}，模板只用内层 data 字段。 */
 const summary = {
@@ -65,6 +84,7 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
   it("defaults attachment to result fileUrl without any template", async () => {
     const out = await renderTaskEmail(summary);
     expect(out.attachmentUrl).toBe("https://minio.example.com/scheduled-task/xxx/result.xlsx");
+    expect(out.attachmentFilename).toBe("每日对账.xlsx");
   });
 
   it("keeps attachment null when result has no fileUrl and no template", async () => {
@@ -125,6 +145,7 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
         subject: "【SQL定时查询】{任务名称} · {执行状态}",
         body: "任务名称：{任务名称} 执行时间：{执行时间} 总数：{结果总数量} 行 格式：{文件格式} 预览：{预览行数} {预览结果表格} 说明：{文件说明} 下载：{文件链接} 查看：{站内链接}",
         attachmentUrl: "{文件链接}",
+        fieldAliases: STANDARD_ALIASES,
       },
     );
     expect(out.subject).toBe("【SQL定时查询】任务名 · 成功");
@@ -134,8 +155,42 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
     // 只取前 20 行：第 20 行在，第 21 行不在
     expect(out.html).toContain("<td>20</td>");
     expect(out.html).not.toContain("<td>21</td>");
-    expect(out.html).toContain("1.80 MB");
+    expect(out.html).toContain("说明：任务名.xlsx / xlsx / 1.80 MB");
     expect(out.html).toContain("http://www.xxx.com/yyy/zzz");
+  });
+
+  it("uses taskName + original file extension as the display name in fileDesc", async () => {
+    const out = await renderTaskEmail(
+      {
+        ...summary,
+        taskName: "每日对账",
+        result: {
+          status: 200,
+          redirects: 0,
+          attempt: 1,
+          data: {
+            code: 200,
+            msg: "成功",
+            data: {
+              rowCount: 1286,
+              fileName: "季度报表.xlsx",
+              fileType: "xlsx",
+              fileSize: 1887436,
+              fileUrl: "https://minio.example.com/scheduled-task/xxx/result.xlsx",
+            },
+          },
+        },
+      },
+      {
+        subject: "完成",
+        body: "说明：{文件说明}",
+        fieldAliases: STANDARD_ALIASES,
+      },
+    );
+
+    expect(out.html).toContain("说明：每日对账.xlsx / xlsx / 1.80 MB");
+    expect(out.html).not.toContain("季度报表");
+    expect(out.attachmentFilename).toBe("每日对账.xlsx");
   });
 
   it("resolves failure reason from outer msg when result is absent", async () => {
@@ -149,6 +204,7 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
       {
         subject: "【SQL定时查询】{任务名称} · {执行状态}",
         body: "任务名称：{任务名称} 失败原因：{失败原因} 查看：{站内链接}",
+        fieldAliases: STANDARD_ALIASES,
       },
     );
     expect(out.subject).toBe("【SQL定时查询】每日对账 · 失败");
@@ -176,6 +232,7 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
       body: "成功正文",
       subjectFailed: "【SQL定时查询】{任务名称} · {执行状态}",
       bodyFailed: "失败原因：{失败原因}",
+      fieldAliases: STANDARD_ALIASES,
     });
     expect(out.subject).toBe("【SQL定时查询】任务名 · 失败");
     expect(out.html).toContain("失败原因：SQL 执行超时");
@@ -184,12 +241,13 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
     const fallback = await renderTaskEmail(failed, {
       subject: "标题 {执行状态}",
       body: "正文 {执行状态}",
+      fieldAliases: STANDARD_ALIASES,
     });
     expect(fallback.subject).toBe("标题 失败");
     expect(fallback.html).toContain("正文 失败");
   });
 
-  it("beautifies the recommended template: line breaks kept, file/site links become buttons", async () => {
+  it("beautifies the recommended template: line breaks kept, bare links become plain anchors", async () => {
     const out = await renderTaskEmail(
       {
         ...summary,
@@ -214,15 +272,20 @@ describe("renderTaskEmail with user templates (flattened data context)", () => {
       {
         subject: "【SQL定时查询】{任务名称}",
         body: "任务名称：{任务名称}\n执行时间：{执行时间}\n结果总数量：{结果总数量}行\n文件格式：{文件格式}\n下载链接：{文件链接}\n点击查看本次执行详情：{站内链接}",
+        fieldAliases: STANDARD_ALIASES,
       },
     );
     // 换行保留为 <br>
     expect(out.html).toContain("任务名称：每日对账<br>执行时间：");
-    // 文件/站内链接按钮化（URL 只进 href，正文只留按钮文案）
-    expect(out.html).toContain('href="https://minio.example.com/scheduled-task/xxx/result.xlsx"');
-    expect(out.html).toContain(">下载附件</a>");
-    expect(out.html).toContain('href="http://www.xxx.com/yyy/zzz"');
-    expect(out.html).toContain(">查看详情</a>");
+    // 文件/站内链接 → 普通超链接（蓝色下划线，文字保持 URL 原文，非按钮样式）
+    const fileAnchor = `<a href="https://minio.example.com/scheduled-task/xxx/result.xlsx" style="color:#2563eb;text-decoration:underline;">https://minio.example.com/scheduled-task/xxx/result.xlsx</a>`;
+    const viewAnchor = `<a href="http://www.xxx.com/yyy/zzz" style="color:#2563eb;text-decoration:underline;">http://www.xxx.com/yyy/zzz</a>`;
+    expect(out.html).toContain(fileAnchor);
+    expect(out.html).toContain(viewAnchor);
+    // 不再是实心按钮（背景色/padding/按钮文案均不出现）
+    expect(out.html).not.toContain("background-color");
+    expect(out.html).not.toContain(">下载附件</a>");
+    expect(out.html).not.toContain(">查看详情</a>");
     // 纯文本版保留裸 URL 与原始换行
     expect(out.text).toContain("任务名称：每日对账\n执行时间：2026-09-18 11:11:00");
     expect(out.text).toContain(

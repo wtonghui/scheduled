@@ -4,15 +4,31 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createConnection } from "mysql2/promise";
 import { acquireMigrationLock } from "./migration-lock.mjs";
-import { migrationCollation } from "./migration-collation.mjs";
+import { migrationCollation, prepareMigrationSession } from "./migration-collation.mjs";
 
 // Shared SQL execution helpers; validation/recovery behavior remains preserved here.
 export { migrationSql, ensureAttachmentColumns };
 
 const migrationsDirectory = join(dirname(fileURLToPath(import.meta.url)), "..", "prisma", "migrations");
-const checksum = (sql) => createHash("sha256").update(sql).digest("hex");
-// Existing releases used this digest. Validate it before allowing a transition.
-const legacyChecksum = (sql) => createHash("sha512").update(sql).digest("hex").slice(0, 64);
+const normalizeSqlLineEndings = (sql) => sql.replace(/\r\n?/g, "\n");
+const checksum = (sql) => createHash("sha256").update(normalizeSqlLineEndings(sql)).digest("hex");
+// Existing releases used the legacy sha512 digest. Validate it before allowing a transition.
+// Historical records may have been computed from LF or CRLF checkouts.
+const sqlLineEndingVariants = (sql) => {
+  const lf = normalizeSqlLineEndings(sql);
+  const crlf = lf.replace(/\n/g, "\r\n");
+  return new Set([sql, lf, crlf]);
+};
+const acceptedChecksums = (sql) => new Set(
+  [...sqlLineEndingVariants(sql)].flatMap((variant) => [
+    createHash("sha256").update(variant).digest("hex"),
+    createHash("sha512").update(variant).digest("hex").slice(0, 64),
+  ]),
+);
+const acceptedLegacyChecksums = (sql) => new Set(
+  [...sqlLineEndingVariants(sql)].map((variant) =>
+    createHash("sha512").update(variant).digest("hex").slice(0, 64)),
+);
 const normalizeRow = (row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k.toLowerCase(), v]));
 const isLegacyInitFailure = (row) => row.migration_name === "20260820072048_init"
   && /REFERENCES command denied to user/i.test(row.logs ?? "");
@@ -20,10 +36,10 @@ const foreignKeyPattern = () => /ALTER TABLE `([^`]+)` ADD CONSTRAINT `([^`]+)` 
 
 function migrationSql(sql, foreignKeyMode, collation = "utf8mb4_unicode_ci") {
   sql = sql.replace(/\bCOLLATE\s+utf8mb4_unicode_ci\b/gi, `COLLATE ${collation}`);
-  if (foreignKeyMode === "database") return sql;
+  if (foreignKeyMode !== "application") throw new Error("invalid foreign-key mode; only application is supported");
   const result = sql.replace(foreignKeyPattern(), "");
   const statements = result.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, "");
-  if (/\bFOREIGN\s+KEY\b/i.test(statements)) throw new Error("unsupported foreign key DDL in application mode; migration must separate standalone FK statements");
+  if (/\b(?:FOREIGN\s+KEY|REFERENCES)\b/i.test(statements)) throw new Error("unsupported foreign key DDL in application mode; migration must separate standalone FK statements");
   return result;
 }
 const ownerMigration = "20260824015447_add_task_owner_token";
@@ -97,17 +113,7 @@ async function ensureForeignKeys(conn, keys, name, foreignKeyMode) {
     console.warn(`[migrate] ${name}: application-managed relationships; ${missing.length} missing foreign key(s) intentionally not created; data references verified`);
     return;
   }
-  console.log(`[migrate] recovering ${name}: ${missing.length} missing foreign key(s); existing tables are preserved`);
-  for (const key of missing) {
-    try { await conn.query(key.statement); }
-    catch (error) {
-      throw new Error(`cannot recover ${name}, foreign key ${key.constraint_name}: ${error?.message ?? error}; use a migration account with REFERENCES privilege on the referenced tables, then rerun. No migration history was changed.`, { cause: error });
-    }
-  }
-  const verified = await readKeys();
-  if (keys.some((key) => !verified.some((actual) => matches(key, actual)))) {
-    throw new Error(`cannot recover ${name}: foreign key verification failed; migration history unchanged`);
-  }
+  throw new Error("invalid foreign-key mode; only application is supported");
 }
 
 async function resolveRecoveredMigration(conn, { name, sql, previous, previousRows = [previous] }) {
@@ -179,9 +185,9 @@ async function ensureAttachmentColumns(conn) {
   if (tables.some((table) => !matchesVarchar(find(verified, table), "YES"))) throw new Error("attachment_filename verification failed; migration history unchanged");
 }
 
-export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "strict", foreignKeyMode = "database" } = {}) {
+export async function applyMigrations(conn, directory = migrationsDirectory, { historyMode = "strict", foreignKeyMode = "application" } = {}) {
   if (!["strict", "legacy"].includes(historyMode)) throw new Error(`invalid migration history mode: ${historyMode}; expected strict or legacy`);
-  if (!["database", "application"].includes(foreignKeyMode)) throw new Error(`invalid foreign-key mode: ${foreignKeyMode}; expected database or application`);
+  if (foreignKeyMode !== "application") throw new Error("invalid foreign-key mode; only application is supported");
   const lock = await acquireMigrationLock(conn);
   try {
     const collation = await migrationCollation(conn);
@@ -215,7 +221,7 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       const previousRows = history.get(name) ?? [];
       // Validate every attempt, not just whichever row happens to be selected.
       for (const record of previousRows) {
-        if (![checksum(sql), legacyChecksum(sql)].includes(record.checksum)) {
+        if (!acceptedChecksums(sql).has(record.checksum)) {
           throw new Error(`checksum mismatch for applied migration ${record.migration_name}, record ${record.id}`);
         }
       }
@@ -235,7 +241,7 @@ export async function applyMigrations(conn, directory = migrationsDirectory, { h
       if (!previous || (!previous.logs && previous.finished_at)) continue;
       // Explicit compatibility with the old JS runner only. Its completed error
       // records use a distinct checksum. Never hide failures from the new runner.
-      if (!needsConsolidation && historyMode === "legacy" && previous.finished_at && previous.checksum === legacyChecksum(sql)) {
+      if (!needsConsolidation && historyMode === "legacy" && previous.finished_at && acceptedLegacyChecksums(sql).has(previous.checksum)) {
         legacySkipped.add(name);
       } else if (!recoveryKind(previous)) {
         throw new Error(`failed or unfinished migration ${name}; inspect and explicitly resolve before deployment`);
@@ -289,9 +295,10 @@ async function main() {
     timezone: url.searchParams.get("timezone") ?? "Z", multipleStatements: true, connectTimeout: 30000,
   });
   try {
+    await prepareMigrationSession(conn);
     const policy = {
       historyMode: process.env.MIGRATION_HISTORY_MODE ?? "strict",
-      foreignKeyMode: process.env.MIGRATION_FOREIGN_KEY_MODE ?? "database",
+      foreignKeyMode: process.env.MIGRATION_FOREIGN_KEY_MODE ?? "application",
     };
     console.log(`[migrate] history_mode=${policy.historyMode}, foreign_key_mode=${policy.foreignKeyMode}`);
     const count = await applyMigrations(conn, migrationsDirectory, policy);

@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { encryptSecret } from "../../src/lib/crypto";
-import { resolveSignSecret } from "../../src/modules/execution/executors/http";
+import { resolveSignSecret } from "../../src/executors/http";
 import { buildTaskSignature, verifyWebhook } from "../../src/modules/webhook/signature";
 
 describe("buildTaskSignature", () => {
